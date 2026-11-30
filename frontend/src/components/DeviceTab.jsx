@@ -1,12 +1,12 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  Sliders, 
-  Save, 
-  CheckCircle2, 
-  AlertCircle, 
-  RefreshCw, 
-  Calculator, 
-  ShieldCheck, 
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  Sliders,
+  Save,
+  CheckCircle2,
+  AlertCircle,
+  RefreshCw,
+  Calculator,
+  ShieldCheck,
   ShieldAlert,
   Cpu,
   Radio,
@@ -18,9 +18,86 @@ import {
   HelpCircle,
   X,
   Info,
+  Clock,
+  Target,
+  Send,
 } from 'lucide-react';
-import { calcWaterLevel } from '../lib/device';
+import {
+  calcWaterLevel,
+  isDeviceOnline,
+  normalizeModeState,
+  isModeApplied,
+  isPast,
+  formatInterval,
+  formatWibClock
+} from '../lib/device';
 import { apiFetch } from '../lib/api';
+import { listenSocket } from '../lib/socket';
+import useTestStream from '../lib/useTestStream';
+import DeviceLivePanel from './DeviceLivePanel';
+
+// Preset interval mode normal (menit) & durasi mode uji (menit)
+const INTERVAL_PRESETS_MIN = [5, 15, 30, 60, 120];
+const TEST_DURATIONS_MIN = [1, 5, 10, 30];
+
+const COMMAND_LABELS = {
+  set_mode: 'Ubah mode',
+  restart: 'Restart',
+  calibrate: 'Kalibrasi',
+  sensor_power: 'Daya sensor',
+  resend: 'Kirim ulang data'
+};
+
+const sameDevice = (a, b) =>
+  !!a && !!b && (a === b || String(a).replace(/\s+/g, '-') === String(b).replace(/\s+/g, '-'));
+
+// Tanggal WIB "YYYY-MM-DD" dari epoch ms
+function wibDateString(ms) {
+  const d = new Date(ms + 7 * 3600 * 1000);
+  return d.toISOString().slice(0, 10);
+}
+
+function describeMode(mode, intervalSec, testDurationSec) {
+  if (!mode) return 'tidak dilaporkan';
+  if (mode === 'test') return testDurationSec ? `Mode uji (${formatInterval(testDurationSec)})` : 'Mode uji';
+  return `Normal, tiap ${formatInterval(intervalSec)}`;
+}
+
+const STATUS_TONE = {
+  ok:      { bg: '#ecfdf5', border: '#a7f3d0', fg: '#059669' },
+  wait:    { bg: '#fffbeb', border: '#fde68a', fg: '#b45309' },
+  bad:     { bg: '#fef2f2', border: '#fecaca', fg: '#dc2626' },
+  neutral: { bg: '#f8fafc', border: '#e2e8f0', fg: '#475569' }
+};
+
+function InfoTile({ label, value, sub, tone = 'neutral' }) {
+  const t = STATUS_TONE[tone] || STATUS_TONE.neutral;
+  return (
+    <div style={{ padding: '12px 14px', borderRadius: '10px', background: t.bg, border: `1px solid ${t.border}` }}>
+      <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b' }}>{label}</span>
+      <div className="mono-text" style={{ fontSize: '0.95rem', fontWeight: 800, color: t.fg, marginTop: '5px' }}>{value}</div>
+      {sub ? <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '3px' }}>{sub}</div> : null}
+    </div>
+  );
+}
+
+function Feedback({ fb, style }) {
+  if (!fb) return null;
+  const ok = fb.type === 'success';
+  return (
+    <div style={{
+      padding: '10px 14px', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '8px',
+      fontSize: '0.82rem', fontWeight: 600,
+      background: ok ? '#ecfdf5' : '#fef2f2',
+      border: `1px solid ${ok ? '#a7f3d0' : '#fecaca'}`,
+      color: ok ? '#059669' : '#dc2626',
+      ...style
+    }}>
+      {ok ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+      <span>{fb.text}</span>
+    </div>
+  );
+}
 
 // ===========================================================================
 //  Komponen diagnostik: aturan "null BUKAN sehat"
@@ -31,6 +108,29 @@ import { apiFetch } from '../lib/api';
 //  kesalahan itu tidak terulang di sisi UI: data yang tidak dilaporkan
 //  dirender ABU-ABU dengan teks eksplisit, tidak pernah hijau.
 // ===========================================================================
+
+// Kode gagal jaringan dari firmware (PubSubClient state(), -100 = WiFi gagal)
+const NET_RC_LABEL = {
+  '-100': 'WiFi tidak tersambung',
+  '-4': 'server tidak menjawab',
+  '-3': 'koneksi terputus',
+  '-2': 'server tak terjangkau',
+  '-1': 'terputus',
+  '1': 'protokol ditolak',
+  '2': 'ID ditolak',
+  '3': 'broker tidak tersedia',
+  '4': 'user/password salah',
+  '5': 'tidak diizinkan'
+};
+
+function netStatusText(d) {
+  if (d.net_fail_wakes == null) return null;
+  if (Number(d.net_fail_wakes) === 0) return 'lancar';
+  const reason = NET_RC_LABEL[String(d.net_last_rc)] || `kode ${d.net_last_rc}`;
+  return `sempat gagal ${d.net_fail_wakes}x: ${reason}`;
+}
+
+const msToSec = (ms) => (ms != null ? Math.round(Number(ms) / 100) / 10 : null);
 
 const DIAG_TONE = {
   ok:      { bg: '#ecfdf5', border: '#a7f3d0', fg: '#059669' },
@@ -90,13 +190,15 @@ function DiagCounter({ label, value, alertAbove, alertBelow }) {
 }
 
 export default function DeviceTab({
-  device, 
+  device,
   currentUser,
-  latestReading, 
+  latestReading,
   onCalibrationUpdated,
   authToken
 }) {
   const isAdmin = currentUser?.role === 'admin';
+  const deviceId = device?.device_id;
+
   // --- Calibration State ---
   const [formData, setFormData] = useState({
     sensor_height_cm: 600.0,
@@ -133,15 +235,58 @@ export default function DeviceTab({
   const [alerts, setAlerts] = useState([]);
   const [diagnostics, setDiagnostics] = useState(null);
   const [actionFeedback, setActionFeedback] = useState(null);
-  const [loadingAction, setLoadingAction] = useState(false);
   const [isSpinningAlerts, setIsSpinningAlerts] = useState(false);
-
-  // --- Sampling Interval & Duty Cycle State ---
-  const [selectedInterval, setSelectedInterval] = useState(900);
-  const [loadingInterval, setLoadingInterval] = useState(false);
-  const [intervalFeedback, setIntervalFeedback] = useState(null);
-
   const [isSpinningDiag, setIsSpinningDiag] = useState(false);
+
+  // --- Mode Operasi (desired vs reported, GET/POST /mode) ---
+  const [modeState, setModeState] = useState(null);
+  const [modeChoice, setModeChoice] = useState('normal');
+  const [intervalMin, setIntervalMin] = useState('15');
+  const [testDurationMin, setTestDurationMin] = useState(5);
+  const [loadingMode, setLoadingMode] = useState(false);
+  const [modeFeedback, setModeFeedback] = useState(null);
+  const modeFormInitRef = useRef(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  // --- Panel live & perintah ---
+  const [liveFeedback, setLiveFeedback] = useState(null);
+  const [endingTest, setEndingTest] = useState(false);
+  const [powerLoading, setPowerLoading] = useState(false);
+  const [cmdLoading, setCmdLoading] = useState(false);
+  const [cmdFeedback, setCmdFeedback] = useState(null);
+  const [resendDate, setResendDate] = useState(() => wibDateString(Date.now() - 86400000));
+
+  const fetchAlerts = useCallback(async () => {
+    if (!deviceId) return;
+    try {
+      const json = await apiFetch(`/api/alerts/${deviceId}?status=active`, { token: authToken });
+      setAlerts(json.data);
+    } catch (e) {
+      console.error('Error fetching alerts:', e);
+    }
+  }, [deviceId, authToken]);
+
+  const fetchDiagnostics = useCallback(async () => {
+    if (!deviceId) return;
+    try {
+      const json = await apiFetch(`/api/diagnostics/${deviceId}`, { token: authToken });
+      if (json.data.length > 0) {
+        setDiagnostics(json.data[0]);
+      }
+    } catch (e) {
+      console.error('Error fetching diagnostics:', e);
+    }
+  }, [deviceId, authToken]);
+
+  const fetchMode = useCallback(async () => {
+    if (!deviceId) return;
+    try {
+      const json = await apiFetch(`/api/devices/${deviceId}/mode`, { token: authToken });
+      setModeState(normalizeModeState(json));
+    } catch (e) {
+      console.error('Error fetching mode:', e);
+    }
+  }, [deviceId, authToken]);
 
   const handleRefreshAlerts = async () => {
     setIsSpinningAlerts(true);
@@ -192,46 +337,136 @@ export default function DeviceTab({
     Number(diagnostics.panic_count) > 0
   );
 
+  // Data awal per perangkat. Sengaja tidak bergantung pada objek `device`
+  // utuh: objek itu diperbarui pada setiap frame socket (1 dtk saat mode uji).
   useEffect(() => {
-    if (device) {
-      setFormData(prev => ({
-        ...prev,
-        sensor_height_cm: Number(device.sensor_height_cm) || 600.0,
-        offset_cm: Number(device.calibrated_offset) || 0.0,
-        slope: Number(device.calibrated_slope) || 1.0
-      }));
-      if (device.sampling_interval_sec) {
-        setSelectedInterval(Number(device.sampling_interval_sec));
+    if (!deviceId) return;
+    fetchAlerts();
+    fetchDiagnostics();
+    fetchMode();
+    const poll = setInterval(fetchMode, 60000);
+    return () => clearInterval(poll);
+  }, [deviceId, fetchAlerts, fetchDiagnostics, fetchMode]);
+
+  // Isi ulang form kalibrasi hanya bila nilai kalibrasi di server berubah.
+  useEffect(() => {
+    if (!deviceId) return;
+    setFormData({
+      sensor_height_cm: Number(device?.sensor_height_cm) || 600.0,
+      offset_cm: Number(device?.calibrated_offset) || 0.0,
+      slope: Number(device?.calibrated_slope) || 1.0
+    });
+  }, [deviceId, device?.sensor_height_cm, device?.calibrated_offset, device?.calibrated_slope]);
+
+  // Isi form mode sekali per perangkat dari desired state.
+  useEffect(() => {
+    if (!modeState || modeFormInitRef.current === deviceId) return;
+    modeFormInitRef.current = deviceId;
+    const sec = modeState.desired.interval_sec || Number(device?.sampling_interval_sec) || 900;
+    setIntervalMin(String(Math.min(1440, Math.max(1, Math.round(sec / 60)))));
+  }, [modeState, deviceId, device?.sampling_interval_sec]);
+
+  // Socket: `device:mode` -> segarkan state mode; data live (bukan uji)
+  // berarti perangkat baru bangun -> reported mungkin berubah.
+  useEffect(() => {
+    if (!deviceId) return;
+    const { on, offAll } = listenSocket();
+    let timer = null;
+    const refreshSoon = () => {
+      clearTimeout(timer);
+      timer = setTimeout(fetchMode, 1500);
+    };
+
+    on('device:mode', (payload) => {
+      if (!payload || !sameDevice(payload.device_id || payload.deviceId, deviceId)) return;
+      if (payload.desired || payload.reported) {
+        const partial = normalizeModeState(payload);
+        setModeState((prev) => ({
+          ...(prev || partial),
+          ...(payload.desired ? { desired: partial.desired } : {}),
+          ...(payload.reported ? { reported: partial.reported } : {}),
+          ...(payload.last_seen ? { last_seen: partial.last_seen } : {}),
+          ...(payload.next_wake_estimate ? { next_wake_estimate: partial.next_wake_estimate } : {})
+        }));
       }
-      fetchAlerts();
-      fetchDiagnostics();
-    }
-  }, [device, isAdmin]);
+      refreshSoon();
+    });
 
-  const fetchAlerts = async () => {
-    if (!device?.device_id) return;
-    try {
-      const json = await apiFetch(`/api/alerts/${device.device_id}?status=active`, { token: authToken });
-      setAlerts(json.data);
-    } catch (e) {
-      console.error('Error fetching alerts:', e);
-    }
+    on('sensor:data', (data) => {
+      const d = data?.data && typeof data.data === 'object' ? data.data : data;
+      if (!d || !sameDevice(d.device_id || data?.device_id, deviceId)) return;
+      if (d.source === 'test' || d.mode === 'test') return;
+      refreshSoon();
+    });
+
+    return () => {
+      clearTimeout(timer);
+      offAll();
+    };
+  }, [deviceId, fetchMode]);
+
+  // --- Turunan state mode ---
+  const desired = modeState?.desired || {
+    mode: 'normal',
+    interval_sec: Number(device?.sampling_interval_sec) || null,
+    test_duration_sec: null,
+    expires_at: null,
+    applied_at: null
   };
+  const reported = modeState?.reported || { mode: null, interval_sec: null, at: null };
+  const lastSeen = modeState?.last_seen || device?.last_seen || null;
+  const nextWake = modeState?.next_wake_estimate || null;
+  // `in_sync` dari backend diutamakan; fallback ke perbandingan lokal.
+  const applied = modeState?.in_sync ?? isModeApplied(desired, reported);
+  const desiredTestExpired = desired.mode === 'test' && isPast(desired.expires_at) && reported.mode !== 'test';
+  const modeTestActive = reported.mode === 'test' || (desired.mode === 'test' && !desiredTestExpired);
 
-  const fetchDiagnostics = async () => {
-    if (!device?.device_id) return;
-    try {
-      const json = await apiFetch(`/api/diagnostics/${device.device_id}`, { token: authToken });
-      if (json.data.length > 0) {
-        setDiagnostics(json.data[0]);
-      }
-    } catch (e) {
-      console.error('Error fetching diagnostics:', e);
+  const stream = useTestStream(deviceId, authToken, modeTestActive);
+  const testActive = modeTestActive || (now - stream.lastTestFrameAt < 5000);
+
+  // Jam lokal: 1 dtk saat uji (hitung mundur), 30 dtk saat normal.
+  useEffect(() => {
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), testActive ? 1000 : 30000);
+    return () => clearInterval(t);
+  }, [testActive]);
+
+  const online = isDeviceOnline(lastSeen);
+  const lateIntervalSec = reported.interval_sec || desired.interval_sec || 900;
+  const overdue = !online && !!lastSeen && (now - new Date(lastSeen).getTime()) > (lateIntervalSec * 2 + 300) * 1000;
+  // Akhir uji: dari backend bila ada, atau perkiraan applied_at + durasi.
+  const testUntilMs = modeState?.test_until
+    ? new Date(modeState.test_until).getTime()
+    : (desired.mode === 'test' && applied && desired.applied_at && desired.test_duration_sec)
+      ? new Date(desired.applied_at).getTime() + desired.test_duration_sec * 1000
+      : null;
+  const remainingSec = testUntilMs && !Number.isNaN(testUntilMs) ? Math.max(0, Math.round((testUntilMs - now) / 1000)) : null;
+  const firmwareVersion = modeState?.firmware_version || device?.firmware_version || diagnostics?.firmware_version || null;
+
+  let applyStatus = null;
+  if (modeState) {
+    if (applied) {
+      applyStatus = { tone: 'ok', text: `Diterapkan ${formatWibClock(desired.applied_at || reported.at || lastSeen)}` };
+    } else if (desiredTestExpired) {
+      applyStatus = { tone: 'bad', text: 'Perintah mode uji kedaluwarsa sebelum perangkat bangun. Kirim ulang bila masih diperlukan.' };
+    } else if (online) {
+      applyStatus = { tone: 'wait', text: 'Menunggu konfirmasi perangkat...' };
+    } else if (nextWake) {
+      applyStatus = {
+        tone: 'wait',
+        text: `Menunggu perangkat bangun (±${formatWibClock(nextWake)})${isPast(nextWake) ? ' - melewati perkiraan' : ''}`
+      };
+    } else {
+      applyStatus = { tone: 'wait', text: 'Menunggu perangkat bangun' };
     }
-  };
+  }
 
-  // Calibration calculations: based on latest reading
-  const rawDist = latestReading?.raw_distance_cm != null ? Number(latestReading.raw_distance_cm) : 420.0;
+  // --- Kalkulasi simulasi kalibrasi ---
+  // Saat mode uji, gunakan frame live terbaru sebagai jarak acuan simulasi.
+  const liveRaw = testActive ? stream.latest?.raw_distance_cm : null;
+  const rawDist = liveRaw != null
+    ? Number(liveRaw)
+    : latestReading?.raw_distance_cm != null ? Number(latestReading.raw_distance_cm) : 420.0;
   const currentHeight = Number(device?.sensor_height_cm) || 600.0;
   const currentOffset = Number(device?.calibrated_offset) || 0.0;
   const currentSlope = Number(device?.calibrated_slope) || 1.0;
@@ -245,19 +480,28 @@ export default function DeviceTab({
 
   const handleCalibrationSubmit = async (e) => {
     e.preventDefault();
-    if (!device?.device_id) return;
+    if (!deviceId) return;
     setLoadingCalib(true);
     setCalibFeedback(null);
 
     try {
-      await apiFetch(`/api/calibration/${device.device_id}`, { token: authToken, method: 'POST', body: formData });
-      setCalibFeedback({ type: 'success', text: 'Parameter konfigurasi sensor berhasil disimpan di server.' });
+      await apiFetch(`/api/calibration/${deviceId}`, { token: authToken, method: 'POST', body: formData });
+      setCalibFeedback({ type: 'success', text: 'Parameter kalibrasi disimpan di server dan akan dikirim ke perangkat saat terhubung.' });
       if (onCalibrationUpdated) onCalibrationUpdated();
     } catch (err) {
       setCalibFeedback({ type: 'error', text: err.message });
     } finally {
       setLoadingCalib(false);
     }
+  };
+
+  const handleTakeLiveH = () => {
+    if (!stream.metrics) return;
+    setFormData((prev) => ({ ...prev, sensor_height_cm: Number(stream.metrics.median.toFixed(1)) }));
+    setCalibFeedback({
+      type: 'success',
+      text: `H diisi ${stream.metrics.median.toFixed(1)} cm dari median ${stream.metrics.sampleCount} frame live. Klik "Simpan Konfigurasi Sensor" untuk menerapkan.`
+    });
   };
 
   const handleResolveAlert = async (alertId) => {
@@ -275,42 +519,344 @@ export default function DeviceTab({
     }
   };
 
-  const handleRemoteCommand = async (commandName, endpoint, body = null) => {
-    setLoadingAction(true);
+  // POST /mode lalu perbarui state (pakai respons bila memuat desired)
+  const postMode = async (body) => {
+    const json = await apiFetch(`/api/devices/${deviceId}/mode`, { token: authToken, method: 'POST', body });
+    if (json?.desired || json?.data?.desired) {
+      setModeState(normalizeModeState(json));
+    } else {
+      setModeState((prev) => prev ? {
+        ...prev,
+        desired: {
+          ...prev.desired,
+          mode: body.mode,
+          interval_sec: body.interval_sec ?? prev.desired.interval_sec,
+          test_duration_sec: body.duration_sec ?? prev.desired.test_duration_sec,
+          expires_at: null,
+          applied_at: null
+        },
+        in_sync: false
+      } : prev);
+    }
+    fetchMode();
+    return json;
+  };
+
+  const handleApplyMode = async () => {
+    if (!deviceId) return;
+    let body;
+    if (modeChoice === 'test') {
+      if (!isAdmin) return;
+      body = { mode: 'test', duration_sec: testDurationMin * 60 };
+    } else {
+      const min = Number(intervalMin);
+      if (!Number.isInteger(min) || min < 1 || min > 1440) {
+        setModeFeedback({ type: 'error', text: 'Interval harus bilangan bulat 1 - 1440 menit.' });
+        return;
+      }
+      body = { mode: 'normal', interval_sec: min * 60 };
+    }
+
+    setLoadingMode(true);
+    setModeFeedback(null);
     try {
-      const json = await apiFetch(endpoint, { token: authToken, method: 'POST', body: body ?? undefined });
-      setActionFeedback(json.message || `Perintah ${commandName} berhasil dikirim`);
-    } catch (e) {
-      setActionFeedback(`Gagal: ${e.message}`);
+      const json = await postMode(body);
+      setModeFeedback({
+        type: 'success',
+        text: json?.message || (body.mode === 'test'
+          ? `Mode uji ${testDurationMin} menit dijadwalkan.`
+          : `Interval ${formatInterval(body.interval_sec)} dijadwalkan.`)
+      });
+    } catch (err) {
+      setModeFeedback({ type: 'error', text: err.message });
     } finally {
-      setLoadingAction(false);
-      setTimeout(() => setActionFeedback(null), 4000);
+      setLoadingMode(false);
+      setTimeout(() => setModeFeedback(null), 6000);
     }
   };
 
-  const handleSaveInterval = async () => {
-    if (!device?.device_id) return;
-    setLoadingInterval(true);
-    setIntervalFeedback(null);
+  const handleEndTest = async () => {
+    if (!deviceId || !isAdmin) return;
+    setEndingTest(true);
+    setLiveFeedback(null);
     try {
-      const json = await apiFetch(`/api/devices/${device.device_id}/interval`, {
-        token: authToken,
-        method: 'POST',
-        body: { sampling_interval_sec: selectedInterval }
-      });
-      setIntervalFeedback({ type: 'success', text: json.message });
+      const intervalSec = desired.interval_sec || Number(device?.sampling_interval_sec) || 900;
+      const json = await postMode({ mode: 'normal', interval_sec: intervalSec });
+      setLiveFeedback({ type: 'success', text: json?.message || 'Perintah akhiri uji dikirim. Perangkat kembali ke siklus normal.' });
     } catch (err) {
-      setIntervalFeedback({ type: 'error', text: err.message });
+      setLiveFeedback({ type: 'error', text: err.message });
     } finally {
-      setLoadingInterval(false);
+      setEndingTest(false);
+      setTimeout(() => setLiveFeedback(null), 6000);
     }
+  };
+
+  const handleSensorPower = async (power) => {
+    if (!deviceId || !isAdmin) return;
+    setPowerLoading(true);
+    setLiveFeedback(null);
+    try {
+      const json = await apiFetch(`/api/devices/${deviceId}/sensor-power`, { token: authToken, method: 'POST', body: { power } });
+      setLiveFeedback({ type: 'success', text: json?.message || `Perintah daya sensor ${power ? 'ON' : 'OFF'} dikirim.` });
+    } catch (err) {
+      setLiveFeedback({ type: 'error', text: err.message });
+    } finally {
+      setPowerLoading(false);
+      setTimeout(() => setLiveFeedback(null), 5000);
+    }
+  };
+
+  const runCommand = async (path, body, fallbackText) => {
+    setCmdLoading(true);
+    setCmdFeedback(null);
+    try {
+      const json = await apiFetch(path, { token: authToken, method: 'POST', body });
+      setCmdFeedback({ type: 'success', text: json?.message || fallbackText });
+      fetchMode();
+    } catch (err) {
+      setCmdFeedback({ type: 'error', text: err.message });
+    } finally {
+      setCmdLoading(false);
+      setTimeout(() => setCmdFeedback(null), 6000);
+    }
+  };
+
+  const handleRestart = () => {
+    if (!deviceId) return;
+    if (!window.confirm(`Restart perangkat ${deviceId}? Perintah dijalankan saat perangkat bangun berikutnya.`)) return;
+    runCommand(`/api/devices/${deviceId}/restart`, undefined, 'Perintah restart diantrekan.');
+  };
+
+  const handleResend = () => {
+    if (!deviceId || !resendDate) return;
+    const ms = Date.parse(`${resendDate}T00:00:00+07:00`);
+    if (Number.isNaN(ms)) {
+      setCmdFeedback({ type: 'error', text: 'Tanggal tidak valid.' });
+      return;
+    }
+    // Perangkat mengirim record dengan ts > from, jadi mundur 1 dtk agar 00:00 ikut.
+    const from = Math.floor(ms / 1000) - 1;
+    runCommand(`/api/devices/${deviceId}/resend`, { from }, `Permintaan kirim ulang data sejak ${resendDate} diantrekan.`);
   };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '28px' }}>
 
       {/* ========================================================= */}
-      {/* SECTION 1: KALIBRASI SENSOR AWLR (KHUSUS ADMINISTRATOR)   */}
+      {/* STATUS PERANGKAT                                          */}
+      {/* ========================================================= */}
+      <div className="corporate-card" style={{ padding: '24px 28px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <Cpu size={20} color="#003882" />
+            <h3 style={{ fontSize: '1.15rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>Status Perangkat</h3>
+          </div>
+          <button
+            onClick={fetchMode}
+            className="btn btn-secondary"
+            style={{ padding: '6px 12px', fontSize: '0.75rem', display: 'flex', alignItems: 'center', gap: '6px' }}
+          >
+            <RefreshCw size={13} />
+            <span>Segarkan Status</span>
+          </button>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px' }}>
+          <InfoTile
+            label="Kondisi"
+            tone={online ? 'ok' : overdue ? 'bad' : 'neutral'}
+            value={online ? (reported.mode === 'test' ? 'Online (mode uji)' : 'Online') : overdue ? 'Tidak melapor' : 'Tidur (deep sleep)'}
+            sub={overdue ? 'Melewati 2x interval tanpa data' : null}
+          />
+          <InfoTile
+            label="Terakhir terlihat"
+            value={lastSeen ? formatWibClock(lastSeen) : '--'}
+            sub={lastSeen ? `${new Date(lastSeen).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB` : 'belum pernah'}
+          />
+          <InfoTile
+            label="Perkiraan bangun berikutnya"
+            value={nextWake ? `±${formatWibClock(nextWake)}` : '--'}
+            tone={nextWake && isPast(nextWake) && !online ? 'wait' : 'neutral'}
+            sub={nextWake && isPast(nextWake) && !online ? 'melewati perkiraan' : null}
+          />
+          <InfoTile
+            label="Mode dilaporkan"
+            value={describeMode(reported.mode, reported.interval_sec)}
+            sub={reported.at ? `dilaporkan ${formatWibClock(reported.at)}` : null}
+          />
+          <InfoTile label="Versi firmware" value={firmwareVersion || 'tidak dilaporkan'} />
+        </div>
+      </div>
+
+      {/* ========================================================= */}
+      {/* MODE OPERASI (NORMAL / UJI)                               */}
+      {/* ========================================================= */}
+      <div className="corporate-card" style={{ padding: '24px 28px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <div style={{
+            width: '42px', height: '42px', borderRadius: '10px', background: '#e0f2fe',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#0284c7'
+          }}>
+            <Activity size={22} />
+          </div>
+          <div>
+            <h3 style={{ fontSize: '1.2rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>Mode Operasi</h3>
+            <p style={{ fontSize: '0.82rem', color: '#64748b', margin: '3px 0 0 0' }}>
+              Perubahan disimpan di server dan diterapkan saat perangkat bangun dari deep sleep berikutnya.
+            </p>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '14px', marginTop: '18px' }}>
+          {/* Opsi Normal */}
+          <label style={{
+            border: modeChoice === 'normal' ? '2px solid #0284c7' : '1px solid #e2e8f0',
+            background: modeChoice === 'normal' ? '#f0f9ff' : '#ffffff',
+            borderRadius: '12px', padding: '16px', cursor: 'pointer', display: 'block'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <input type="radio" name="mode-choice" checked={modeChoice === 'normal'} onChange={() => setModeChoice('normal')} />
+              <span style={{ fontSize: '0.98rem', fontWeight: 800, color: '#0f172a' }}>Normal (deep sleep)</span>
+            </div>
+            <div style={{ fontSize: '0.76rem', color: '#64748b', margin: '4px 0 10px 24px' }}>
+              Baca sensor, kirim data, lalu tidur selama interval.
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginLeft: '24px' }}>
+              {INTERVAL_PRESETS_MIN.map((m) => {
+                const sel = Number(intervalMin) === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => { setModeChoice('normal'); setIntervalMin(String(m)); }}
+                    style={{
+                      border: sel ? '1px solid #0284c7' : '1px solid #e2e8f0',
+                      background: sel ? '#0284c7' : '#ffffff', color: sel ? '#ffffff' : '#475569',
+                      padding: '5px 10px', borderRadius: '6px', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer'
+                    }}
+                  >
+                    {formatInterval(m * 60)}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '10px', marginLeft: '24px' }}>
+              <input
+                type="number"
+                min="1"
+                max="1440"
+                step="1"
+                className="corporate-input"
+                style={{ width: '110px', fontWeight: 800, color: '#003882' }}
+                value={intervalMin}
+                onFocus={() => setModeChoice('normal')}
+                onChange={(e) => setIntervalMin(e.target.value)}
+              />
+              <span style={{ fontSize: '0.8rem', color: '#64748b', fontWeight: 600 }}>menit (1 - 1440)</span>
+            </div>
+          </label>
+
+          {/* Opsi Mode Uji */}
+          <label style={{
+            border: modeChoice === 'test' ? '2px solid #16a34a' : '1px solid #e2e8f0',
+            background: modeChoice === 'test' ? '#f0fdf4' : '#ffffff',
+            borderRadius: '12px', padding: '16px', cursor: isAdmin ? 'pointer' : 'not-allowed',
+            display: 'block', opacity: isAdmin ? 1 : 0.6
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <input
+                type="radio"
+                name="mode-choice"
+                checked={modeChoice === 'test'}
+                disabled={!isAdmin}
+                onChange={() => setModeChoice('test')}
+              />
+              <span style={{ fontSize: '0.98rem', fontWeight: 800, color: '#0f172a' }}>Mode Uji (stream 1 detik)</span>
+              <Radio size={15} color="#16a34a" />
+            </div>
+            <div style={{ fontSize: '0.76rem', color: '#64748b', margin: '4px 0 10px 24px' }}>
+              {isAdmin
+                ? 'Sensor tetap menyala dan data dikirim tiap detik. Data uji tidak disimpan ke riwayat.'
+                : 'Hanya administrator yang dapat menjalankan mode uji.'}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginLeft: '24px' }}>
+              {TEST_DURATIONS_MIN.map((m) => {
+                const sel = testDurationMin === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    disabled={!isAdmin}
+                    onClick={() => { setModeChoice('test'); setTestDurationMin(m); }}
+                    style={{
+                      border: sel ? '1px solid #16a34a' : '1px solid #e2e8f0',
+                      background: sel ? '#16a34a' : '#ffffff', color: sel ? '#ffffff' : '#475569',
+                      padding: '5px 10px', borderRadius: '6px', fontSize: '0.76rem', fontWeight: 700,
+                      cursor: isAdmin ? 'pointer' : 'not-allowed'
+                    }}
+                  >
+                    {m} menit
+                  </button>
+                );
+              })}
+            </div>
+          </label>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px', marginTop: '18px' }}>
+          <div style={{ fontSize: '0.8rem', color: '#475569', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            <span>
+              Diinginkan: <strong>{describeMode(desired.mode, desired.interval_sec, desired.test_duration_sec)}</strong>
+              {' '}&bull; Dilaporkan: <strong>{describeMode(reported.mode, reported.interval_sec)}</strong>
+            </span>
+            {applyStatus && (
+              <span style={{
+                display: 'inline-flex', alignItems: 'center', gap: '6px', alignSelf: 'flex-start',
+                padding: '4px 10px', borderRadius: '20px', fontSize: '0.76rem', fontWeight: 700,
+                background: STATUS_TONE[applyStatus.tone].bg,
+                border: `1px solid ${STATUS_TONE[applyStatus.tone].border}`,
+                color: STATUS_TONE[applyStatus.tone].fg
+              }}>
+                {applyStatus.tone === 'ok' ? <CheckCircle2 size={13} /> : <Clock size={13} />}
+                {applyStatus.text}
+              </span>
+            )}
+          </div>
+
+          <button
+            onClick={handleApplyMode}
+            disabled={loadingMode || (modeChoice === 'test' && !isAdmin)}
+            className="btn btn-primary"
+            style={{ padding: '10px 24px', fontSize: '0.88rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}
+          >
+            <Save size={16} />
+            <span>{loadingMode ? 'Mengirim...' : 'Terapkan'}</span>
+          </button>
+        </div>
+
+        <Feedback fb={modeFeedback} style={{ marginTop: '14px' }} />
+      </div>
+
+      {/* ========================================================= */}
+      {/* PANEL LIVE (HANYA SAAT MODE UJI AKTIF)                    */}
+      {/* ========================================================= */}
+      {testActive && (
+        <DeviceLivePanel
+          device={device}
+          stream={stream}
+          isAdmin={isAdmin}
+          applied={reported.mode === 'test' || now - stream.lastTestFrameAt < 5000}
+          remainingSec={remainingSec}
+          onEndTest={handleEndTest}
+          endingTest={endingTest}
+          onSensorPower={handleSensorPower}
+          powerLoading={powerLoading}
+          feedback={liveFeedback}
+        />
+      )}
+
+      {/* ========================================================= */}
+      {/* KALIBRASI SENSOR AWLR (KHUSUS ADMINISTRATOR)               */}
       {/* ========================================================= */}
       {/* ========================================================= */}
       {isAdmin && (
@@ -469,6 +1015,28 @@ export default function DeviceTab({
               <div style={{ fontSize: '0.75rem', color: '#64748b', lineHeight: 1.45, marginTop: '8px' }}>
                 Ukur jarak tegak lurus dengan meteran dari bibir bawah sensor ultrasonik A16 ke dasar sungai atau datum nol meter peil schaal saat tiang terpasang.
               </div>
+
+              {testActive && (
+                <button
+                  type="button"
+                  onClick={handleTakeLiveH}
+                  disabled={!stream.metrics}
+                  className="btn btn-secondary"
+                  style={{
+                    marginTop: '10px', width: '100%', padding: '8px 12px', fontSize: '0.8rem', fontWeight: 700,
+                    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px',
+                    color: '#15803d', background: '#f0fdf4', borderColor: '#86efac'
+                  }}
+                  title="Isi H dengan median jarak mentah dari frame mode uji terbaru"
+                >
+                  <Target size={14} />
+                  <span>
+                    {stream.metrics
+                      ? `Ambil H dari pembacaan live (${stream.metrics.median.toFixed(1)} cm)`
+                      : 'Ambil H dari pembacaan live (menunggu minimal 3 frame valid)'}
+                  </span>
+                </button>
+              )}
             </div>
 
             {/* Input 2 & 3: Offset & Slope */}
@@ -863,214 +1431,87 @@ export default function DeviceTab({
       )}
 
       {/* ========================================================= */}
-      {/* SECTION 2: INTERVAL PEMBACAAN & SIKLUS DAYA (DUTY CYCLE)  */}
+      {/* PERINTAH PERANGKAT                                        */}
       {/* ========================================================= */}
-      <div className="corporate-card" style={{ padding: '28px' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <div style={{
-              width: '42px',
-              height: '42px',
-              borderRadius: '10px',
-              background: '#e0f2fe',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: '#0284c7'
-            }}>
-              <Activity size={22} />
-            </div>
-            <div>
-              <h3 style={{ fontSize: '1.25rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>
-                Interval Pembacaan &amp; Siklus Daya (Deep Sleep Duty Cycle)
-              </h3>
-              <p style={{ fontSize: '0.84rem', color: '#64748b', marginTop: '3px', marginBottom: 0 }}>
-                Pengaturan interval sampling sensor dan transmisi telemetri. Perubahan disinkronkan ke mikrokontroler via <strong>MQTT Retained Message</strong>.
-              </p>
-            </div>
-          </div>
-
-          <div style={{
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
-            padding: '6px 14px',
-            borderRadius: '20px',
-            fontSize: '0.78rem',
-            color: '#64748b'
-          }}>
-            Status Aktif di Alat: <strong style={{ color: '#003882' }}>
-              {(() => {
-                const cur = device?.sampling_interval_sec || 900;
-                return cur >= 3600 ? `${cur / 3600} Jam` : cur >= 60 ? `${cur / 60} Menit` : `${cur} Detik`;
-              })()}
-            </strong>
-          </div>
+      <div className="corporate-card" style={{ padding: '24px 28px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <Send size={19} color="#003882" />
+          <h3 style={{ fontSize: '1.15rem', fontWeight: 800, color: '#0f172a', margin: 0 }}>Perintah</h3>
         </div>
+        <p style={{ fontSize: '0.8rem', color: '#64748b', margin: '4px 0 0 0' }}>
+          Perintah diantrekan di server dan dijalankan saat perangkat terhubung (bangun berikutnya).
+        </p>
 
-        {/* Feedback message */}
-        {intervalFeedback && (
-          <div style={{
-            marginTop: '18px',
-            padding: '12px 16px',
-            borderRadius: '8px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '10px',
-            fontSize: '0.85rem',
-            fontWeight: 600,
-            background: intervalFeedback.type === 'success' ? '#ecfdf5' : '#fef2f2',
-            border: `1px solid ${intervalFeedback.type === 'success' ? '#a7f3d0' : '#fecaca'}`,
-            color: intervalFeedback.type === 'success' ? '#059669' : '#dc2626'
-          }}>
-            {intervalFeedback.type === 'success' ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
-            <span>{intervalFeedback.text}</span>
-          </div>
-        )}
-
-        {/* Preset Selector Grid */}
-        <div style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
-          gap: '14px',
-          marginTop: '20px'
-        }}>
-          {[
-            { sec: 60, title: '1 Menit', sub: 'Mode Uji / Kalibrasi', efficiency: 'Mode Cepat' },
-            { sec: 900, title: '15 Menit', sub: 'Standar AWLR Hidrologi', efficiency: 'Optimal (Rekomendasi)', recommended: true },
-            { sec: 1800, title: '30 Menit', sub: 'Mode Hemat Daya', efficiency: 'Hemat Daya' },
-            { sec: 3600, title: '1 Jam', sub: 'Ultra Hemat Daya', efficiency: 'Ultra Hemat' },
-            { sec: 7200, title: '2 Jam', sub: 'Siaga Panjang', efficiency: 'Maksimum Daya' }
-          ].map((item) => {
-            const isSelected = selectedInterval === item.sec;
-            return (
-              <div
-                key={item.sec}
-                onClick={() => setSelectedInterval(item.sec)}
-                style={{
-                  border: isSelected ? '2px solid #0284c7' : '1px solid #e2e8f0',
-                  background: isSelected ? '#f0f9ff' : '#ffffff',
-                  borderRadius: '12px',
-                  padding: '16px',
-                  cursor: 'pointer',
-                  position: 'relative',
-                  transition: 'all 0.2s ease',
-                  boxShadow: isSelected ? '0 4px 12px rgba(2, 132, 199, 0.15)' : 'none'
-                }}
-              >
-                {item.recommended && (
-                  <span style={{
-                    position: 'absolute',
-                    top: '-10px',
-                    right: '12px',
-                    background: '#0284c7',
-                    color: '#ffffff',
-                    fontSize: '0.65rem',
-                    fontWeight: 800,
-                    padding: '2px 8px',
-                    borderRadius: '10px',
-                    letterSpacing: '0.5px'
-                  }}>
-                    REKOMENDASI
-                  </span>
-                )}
-                <div style={{ fontSize: '1.25rem', fontWeight: 800, color: isSelected ? '#0369a1' : '#0f172a' }}>
-                  {item.title}
-                </div>
-                <div style={{ fontSize: '0.78rem', fontWeight: 600, color: '#64748b', marginTop: '2px' }}>
-                  {item.sub}
-                </div>
-                <div style={{
-                  marginTop: '10px',
-                  paddingTop: '8px',
-                  borderTop: '1px solid #f1f5f9',
-                  fontSize: '0.72rem',
-                  color: isSelected ? '#0284c7' : '#94a3b8'
-                }}>
-                  Efisiensi: <strong>{item.efficiency}</strong>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Action Controls */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px', marginTop: '22px' }}>
-          <div style={{ fontSize: '0.8rem', color: '#64748b', maxWidth: '580px' }}>
-            Konfigurasi disimpan di broker dengan status <strong>MQTT Retain</strong>. Begitu perangkat bangun dari Deep Sleep pada siklus berikutnya, interval ini otomatis diterapkan.
-          </div>
-
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginTop: '16px' }}>
           <button
-            onClick={handleSaveInterval}
-            disabled={loadingInterval}
-            className="btn btn-primary"
-            style={{
-              padding: '10px 24px',
-              fontSize: '0.88rem',
-              fontWeight: 700,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px'
-            }}
+            onClick={handleRestart}
+            disabled={cmdLoading}
+            className="btn btn-secondary"
+            style={{ fontSize: '0.8rem', padding: '8px 14px', display: 'flex', alignItems: 'center', gap: '6px' }}
           >
-            <Save size={16} />
-            <span>{loadingInterval ? 'Meneruskan ke Broker...' : 'Terapkan Interval via MQTT'}</span>
+            <RotateCcw size={14} />
+            <span>Restart Perangkat</span>
           </button>
-        </div>
 
-        {/* Remote Command Console */}
-        <div style={{
-          marginTop: '24px',
-          paddingTop: '18px',
-          borderTop: '1px solid #e2e8f0',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: '12px'
-        }}>
-          <div>
-            <div style={{ fontSize: '0.88rem', fontWeight: 700, color: '#0f172a' }}>Konsol Kendali Jarak Jauh (Remote Command)</div>
-            <div style={{ fontSize: '0.76rem', color: '#64748b' }}>Perintah eksekusi langsung ke perangkat saat online via MQTT</div>
-          </div>
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '0.8rem', color: '#475569', fontWeight: 600 }}>Kirim ulang data sejak</span>
+            <input
+              type="date"
+              className="corporate-input"
+              style={{ width: '160px' }}
+              value={resendDate}
+              max={wibDateString(Date.now())}
+              onChange={(e) => setResendDate(e.target.value)}
+            />
             <button
-              onClick={() => handleRemoteCommand('Restart Perangkat', `/api/devices/${device.device_id}/restart`)}
-              disabled={loadingAction}
+              onClick={handleResend}
+              disabled={cmdLoading || !resendDate}
               className="btn btn-secondary"
-              style={{ fontSize: '0.78rem', padding: '8px 12px', display: 'flex', alignItems: 'center', gap: '6px' }}
-            >
-              <RotateCcw size={14} />
-              <span>Restart Alat</span>
-            </button>
-            <button
-              onClick={() => handleRemoteCommand('Sinkronisasi SD Card', `/api/devices/${device.device_id}/sync`)}
-              disabled={loadingAction}
-              className="btn btn-secondary"
-              style={{ fontSize: '0.78rem', padding: '8px 12px', display: 'flex', alignItems: 'center', gap: '6px' }}
+              style={{ fontSize: '0.8rem', padding: '8px 14px', display: 'flex', alignItems: 'center', gap: '6px' }}
+              title="Perangkat mengirim ulang semua record MicroSD sejak tanggal ini (00:00 WIB)"
             >
               <HardDriveDownload size={14} />
-              <span>Tarik Log SD (Sync)</span>
+              <span>Kirim Ulang</span>
             </button>
           </div>
         </div>
 
-        {actionFeedback && (
-          <div style={{
-            marginTop: '12px',
-            padding: '8px 14px',
-            borderRadius: '6px',
-            background: '#f8fafc',
-            border: '1px solid #cbd5e1',
-            fontSize: '0.8rem',
-            color: '#334155'
-          }}>
-            {actionFeedback}
+        <Feedback fb={cmdFeedback} style={{ marginTop: '14px' }} />
+
+        {modeState?.pending?.length > 0 && (
+          <div style={{ marginTop: '16px', borderTop: '1px solid #e2e8f0', paddingTop: '12px' }}>
+            <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#475569', textTransform: 'uppercase', marginBottom: '8px' }}>
+              Antrean perintah ({modeState.pending.length})
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {modeState.pending.map((p, idx) => {
+                const type = p?.type || p?.cmd_type || 'perintah';
+                const created = p?.created_at;
+                const exp = p?.expires_at;
+                return (
+                  <div key={p?.cmd_id || p?.id || idx} style={{
+                    display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px',
+                    padding: '8px 12px', borderRadius: '8px', background: '#f8fafc', border: '1px solid #e2e8f0',
+                    fontSize: '0.78rem', color: '#334155'
+                  }}>
+                    <span style={{ fontWeight: 700 }}>
+                      {COMMAND_LABELS[type] || type}
+                      {p?.status ? <span className="mono-text" style={{ color: '#64748b', fontWeight: 600 }}> &bull; {p.status}</span> : null}
+                    </span>
+                    <span className="mono-text" style={{ color: '#64748b' }}>
+                      {created ? `dibuat ${formatWibClock(created)}` : ''}
+                      {exp ? ` • kedaluwarsa ${formatWibClock(exp)}` : ''}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
       </div>
 
       {/* ========================================================= */}
-      {/* SECTION 3: KONSOL PERINGATAN (ALERTS CONSOLE) */}
+      {/* KONSOL PERINGATAN (ALERTS CONSOLE) */}
       {/* ========================================================= */}
       <div className="corporate-card" style={{ padding: '28px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
@@ -1091,6 +1532,15 @@ export default function DeviceTab({
             <span>Segarkan Peringatan</span>
           </button>
         </div>
+
+        {actionFeedback && (
+          <div style={{
+            marginBottom: '12px', padding: '8px 14px', borderRadius: '6px', background: '#f8fafc',
+            border: '1px solid #cbd5e1', fontSize: '0.8rem', color: '#334155'
+          }}>
+            {actionFeedback}
+          </div>
+        )}
 
         {alerts.length === 0 ? (
           <div style={{
@@ -1163,7 +1613,7 @@ export default function DeviceTab({
       </div>
 
       {/* ========================================================= */}
-      {/* SECTION 4: KESEHATAN PERANGKAT (DIAGNOSTIK FIRMWARE)      */}
+      {/* KESEHATAN PERANGKAT (DIAGNOSTIK FIRMWARE)                 */}
       {/* ========================================================= */}
       {/* Panel ini merender state `diagnostics` yang sebelumnya sudah  */}
       {/* di-fetch tapi tidak pernah ditampilkan sama sekali. Aturan    */}
@@ -1249,6 +1699,13 @@ export default function DeviceTab({
                 value={diagnostics.sensor_power_on === true ? 'menyala'
                   : diagnostics.sensor_power_on === false ? 'dimatikan' : null}
                 neutralWhenFalse />
+
+              <DiagTile icon={Send} label="Koneksi ke server"
+                state={diagnostics.net_fail_wakes == null ? null : Number(diagnostics.net_fail_wakes) === 0}
+                value={netStatusText(diagnostics)} />
+
+              <DiagCounter label="Lama menyala per bangun (dtk)" value={msToSec(diagnostics.awake_ms)} alertAbove={20} />
+              <DiagCounter label="Terlama sejak laporan lalu (dtk)" value={msToSec(diagnostics.awake_max_ms)} alertAbove={20} />
 
               <DiagCounter label="Gagal tulis SD" value={diagnostics.write_fail_count} alertAbove={0} />
               <DiagCounter label="Antrean belum terkirim" value={diagnostics.pending_unsent} alertAbove={10} />

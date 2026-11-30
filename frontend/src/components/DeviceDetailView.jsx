@@ -5,7 +5,6 @@ import {
   Activity, 
   Sliders, 
   ArrowLeft, 
-  Radio, 
   MapPin, 
   RefreshCw,
   ExternalLink,
@@ -16,7 +15,6 @@ import MonitoringTab from './MonitoringTab';
 import AnalysisTab from './AnalysisTab';
 import DeviceTab from './DeviceTab';
 import OfflineConversionTab from './OfflineConversionTab';
-import TestModeTab from './TestModeTab';
 import { isDeviceOnline } from '../lib/device';
 
 export default function DeviceDetailView({ 
@@ -192,21 +190,10 @@ export default function DeviceDetailView({
           <span className="tab-label">Analisis &amp; Riwayat</span>
         </button>
 
-        {currentUser?.role === 'admin' && (
-          <button 
-            className={`tab-btn ${currentTab === 'test' ? 'active' : ''}`}
-            onClick={() => handleTabChange('test')}
-            title="Mode Pengujian Sensor 1 Detik (Admin Live Stream)"
-          >
-            <span className="tab-icon"><Radio size={16} /></span>
-            <span className="tab-label">Mode Uji (1s)</span>
-          </button>
-        )}
-
         <button 
-          className={`tab-btn ${currentTab === 'device' ? 'active' : ''}`}
+          className={`tab-btn ${currentTab === 'device' || currentTab === 'test' ? 'active' : ''}`}
           onClick={() => handleTabChange('device')}
-          title="Pengaturan & Perangkat"
+          title="Status, Mode Operasi, Mode Uji & Kalibrasi"
         >
           <span className="tab-icon"><Sliders size={16} /></span>
           <span className="tab-label">Perangkat</span>
@@ -246,16 +233,7 @@ export default function DeviceDetailView({
         />
       )}
 
-      {currentTab === 'test' && currentUser?.role === 'admin' && (
-        <TestModeTab 
-          device={device}
-          authToken={authToken}
-          currentUser={currentUser}
-          onRefresh={onRefresh}
-        />
-      )}
-
-      {currentTab === 'device' && (
+      {(currentTab === 'device' || currentTab === 'test') && (
         <DeviceTab 
           device={device}
           currentUser={currentUser}

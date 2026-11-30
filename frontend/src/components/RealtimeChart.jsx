@@ -47,9 +47,11 @@ export default function RealtimeChart({ readings = [] }) {
   const svgRef = useRef(null);
   const clipId = `rt-plot-${useId().replace(/:/g, '')}`;
 
-  // Ambil hanya data yang memiliki timestamp dan water_level_cm yang valid
+  // Ambil hanya data yang memiliki timestamp dan water_level_cm yang valid.
+  // Data mode uji (source 'test', 1 sampel/detik) tidak pernah ditampilkan:
+  // backend tidak lagi menyimpannya, filter ini untuk data lama di database.
   const validReadings = (readings || []).filter(d => {
-    return d && d.timestamp && !isNaN(new Date(d.timestamp).getTime()) && d.water_level_cm !== null && d.water_level_cm !== undefined;
+    return d && d.source !== 'test' && d.timestamp && !isNaN(new Date(d.timestamp).getTime()) && d.water_level_cm !== null && d.water_level_cm !== undefined;
   });
 
   // Ambil hingga 60 sampel terbaru sebagai deret aktif

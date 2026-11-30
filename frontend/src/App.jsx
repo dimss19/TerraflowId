@@ -580,6 +580,12 @@ function DeviceDetailRouteWrapper({
 
     const handleNewData = (data) => {
       if (data && matchesThisDevice(data.device_id)) {
+        // Frame mode uji (1 dtk) hanya untuk panel live di tab Perangkat;
+        // jangan campurkan ke gauge & grafik monitoring.
+        if (data.source === 'test' || data.mode === 'test') {
+          setDevice((prev) => prev ? { ...prev, last_seen: new Date().toISOString(), is_active: true } : prev);
+          return;
+        }
         setLatestReading(data);
         setRealtimeReadings((prev) => {
           const updated = [...prev, data];

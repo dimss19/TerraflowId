@@ -1,6 +1,6 @@
 // Satu koneksi Socket.IO bersama untuk seluruh aplikasi.
 // Sebelumnya halaman detail perangkat membuka 3 koneksi terpisah
-// (App global, wrapper detail, TestModeTab).
+// (App global, wrapper detail, mode uji).
 import { io } from 'socket.io-client';
 
 let socket = null;

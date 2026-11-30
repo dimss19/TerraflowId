@@ -8,9 +8,17 @@ import {
   ChevronLeft, 
   ChevronRight, 
   Database, 
-  Sliders
+  Sliders,
+  AlertTriangle
 } from 'lucide-react';
 import { calcWaterLevel } from '../lib/device';
+import { apiFetch } from '../lib/api';
+import { isTf1Text, parseTf1, tf1RowsToCsv, TF1_ERROR_LABELS } from '../lib/tf1';
+
+// Jumlah record per permintaan offline-batch (batas body server 2 MB).
+const UPLOAD_CHUNK = 1000;
+
+const round1 = (v) => (v == null || !Number.isFinite(v) ? null : Math.round(v * 10) / 10);
 
 export default function OfflineConversionTab({ device, authToken, onRefresh }) {
   // Parameter kalibrasi resmi dari konfigurasi Admin stasiun
@@ -24,10 +32,13 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
   const [parsedRows, setParsedRows] = useState([]);
   const [isParsing, setIsParsing] = useState(false);
   const [parseError, setParseError] = useState(null);
+  // Metadata berkas TF1 (null = CSV lama)
+  const [tf1Meta, setTf1Meta] = useState(null);
 
   // Status sinkronisasi ke database
   const [isSubmittingToDb, setIsSubmittingToDb] = useState(false);
   const [dbSyncSuccess, setDbSyncSuccess] = useState(false);
+  const [dbSyncMessage, setDbSyncMessage] = useState(null);
 
   // Unit toggle untuk pratinjau: 'm' | 'cm'
   const [previewUnit, setPreviewUnit] = useState('m');
@@ -99,6 +110,13 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
       setIsParsing(true);
       setParseError(null);
       setDbSyncSuccess(false);
+      setDbSyncMessage(null);
+
+      if (isTf1Text(text)) {
+        processTf1Text(text, name, size);
+        return;
+      }
+      setTf1Meta(null);
 
       const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
       if (lines.length < 2) {
@@ -195,9 +213,10 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
           second,
           timeFull: formattedFullTime,
           epochSec,
-          rawDistanceCm: Math.round(rawDist * 10) / 10,
-          waterLevelCm: Math.round(waterLevelCm * 10) / 10,
-          waterLevelM: Number((waterLevelCm / 100).toFixed(3))
+          timeWib: timeStr || `${pad(hour)}:${pad(minute)}:${pad(second)}`,
+          rawDistanceCm: round1(rawDist),
+          waterLevelCm: round1(waterLevelCm),
+          err: null
         });
       }
 
@@ -215,6 +234,51 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
     } finally {
       setIsParsing(false);
     }
+  };
+
+  // Berkas MicroSD format TF1 (firmware v2): epoch UTC -> tampil WIB.
+  const processTf1Text = (text, name, size) => {
+    const parsed = parseTf1(text);
+    if (parsed.rows.length === 0) {
+      throw new Error(parsed.unsyncedCount > 0
+        ? `Berkas hanya berisi ${parsed.unsyncedCount} record dengan jam belum sinkron (tidak dapat dikonversi).`
+        : 'Tidak ditemukan baris data yang valid pada berkas TF1 ini.');
+    }
+
+    const rows = parsed.rows.map((r, i) => {
+      // TMA memakai hasil kalibrasi perangkat (lvl_mm). Bila kosong tetapi jarak
+      // ada, hitung dengan parameter kalibrasi server.
+      let tma = r.tmaCm;
+      if (tma == null && r.distanceCm != null) {
+        tma = calcWaterLevel(r.distanceCm, { height: sensorHeightCm, offset: calibOffset, slope: calibSlope });
+      }
+      const [hh, mm, ss] = r.time.split(':').map(Number);
+      return {
+        id: i + 1,
+        date: r.date,
+        hour: hh,
+        minute: mm,
+        second: ss,
+        timeFull: `${r.date} ${r.time}`,
+        timeWib: r.time,
+        epochSec: r.ts,
+        rawDistanceCm: round1(r.distanceCm),
+        waterLevelCm: round1(tma),
+        err: r.err
+      };
+    });
+
+    setTf1Meta({
+      deviceId: parsed.deviceId,
+      sensorHeightMm: parsed.sensorHeightMm,
+      unsyncedCount: parsed.unsyncedCount,
+      invalidCount: parsed.invalidLines.length,
+      errorCount: rows.filter(r => r.err).length
+    });
+    setFileName(name || 'data_sdcard.txt');
+    setFileSize(size || 0);
+    setParsedRows(rows);
+    setPage(1);
   };
 
   // Helper proses berkas
@@ -284,6 +348,8 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
     setParsedRows([]);
     setParseError(null);
     setDbSyncSuccess(false);
+    setDbSyncMessage(null);
+    setTf1Meta(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
@@ -292,7 +358,8 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
     if (parsedRows.length === 0) return;
     const lines = [];
     parsedRows.forEach(r => {
-      const val = previewUnit === 'cm' ? r.waterLevelCm.toFixed(1) : r.waterLevelM.toFixed(3);
+      if (r.waterLevelCm == null) return;
+      const val = previewUnit === 'cm' ? r.waterLevelCm.toFixed(1) : (r.waterLevelCm / 100).toFixed(3);
       lines.push(`${r.timeFull}   ${val}`);
     });
 
@@ -305,21 +372,18 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
     URL.revokeObjectURL(url);
   };
 
-  // Unduh Berkas CSV Standar Spreadsheet
+  // Unduh CSV: tanggal,jam_wib,jarak_cm,tma_cm,error (sama untuk TF1 & CSV lama)
   const handleDownloadCsv = () => {
     if (parsedRows.length === 0) return;
-    const headers = ['Waktu (WIB)', 'TMA (m)', 'TMA (cm)'];
-    const csvLines = [headers.join(',')];
+    const csv = tf1RowsToCsv(parsedRows.map(r => ({
+      date: r.date,
+      time: r.timeWib,
+      distanceCm: r.rawDistanceCm,
+      tmaCm: r.waterLevelCm,
+      err: r.err
+    })));
 
-    parsedRows.forEach(r => {
-      csvLines.push([
-        `"${r.timeFull}"`,
-        r.waterLevelM.toFixed(3),
-        r.waterLevelCm.toFixed(1)
-      ].join(','));
-    });
-
-    const blob = new Blob([csvLines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -328,46 +392,63 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
     URL.revokeObjectURL(url);
   };
 
-  // Simpan Sekaligus ke Database Stasiun
+  // Simpan ke database lewat /api/readings/offline-batch (dipecah per UPLOAD_CHUNK)
   const handleSaveToDatabase = async () => {
     if (parsedRows.length === 0 || isSubmittingToDb || !device?.device_id) return;
-    setIsSubmittingToDb(true);
-    try {
-      const devId = device.device_id;
-      const records = parsedRows.map(r => ({
+    const devId = device.device_id;
+
+    if (tf1Meta?.deviceId && tf1Meta.deviceId !== devId) {
+      const ok = window.confirm(
+        `Berkas ini berasal dari perangkat ${tf1Meta.deviceId}, bukan ${devId}.\n` +
+        `Tetap simpan data ke stasiun ${devId}?`
+      );
+      if (!ok) return;
+    }
+
+    // Record tanpa jarak maupun TMA (galat sensor) tidak dikirim.
+    const records = parsedRows
+      .filter(r => r.rawDistanceCm != null || r.waterLevelCm != null)
+      .map(r => ({
+        // Epoch menjadi sumber waktu utama di server; date/hour/minute
+        // (WIB) tetap dikirim sebagai fallback.
+        ...(r.epochSec ? { timestamp: r.epochSec } : {}),
         date: r.date,
         hour: r.hour,
         minute: r.minute,
         second: r.second || 0,
-        // Epoch (WIB) menjadi sumber waktu utama di server.
-        // date/hour/minute tetap dikirim sebagai fallback.
-        ...(r.epochSec ? { timestamp: r.epochSec } : {}),
         raw_distance_cm: r.rawDistanceCm,
         water_level_cm: r.waterLevelCm
       }));
 
-      const res = await fetch('/api/readings/offline-batch', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
-        },
-        body: JSON.stringify({
-          device_id: devId,
-          records,
-          recalculate: false
-        })
-      });
+    if (records.length === 0) {
+      setDbSyncMessage({ type: 'error', text: 'Tidak ada record dengan pembacaan valid untuk disimpan.' });
+      return;
+    }
 
-      const json = await res.json();
-      if (json.success) {
-        setDbSyncSuccess(true);
-        if (onRefresh) onRefresh();
-      } else {
-        alert(json.error || 'Gagal menyimpan data ke database server');
+    setIsSubmittingToDb(true);
+    setDbSyncMessage(null);
+    let saved = 0;
+    try {
+      for (let i = 0; i < records.length; i += UPLOAD_CHUNK) {
+        const json = await apiFetch('/api/readings/offline-batch', {
+          token: authToken,
+          method: 'POST',
+          body: { device_id: devId, records: records.slice(i, i + UPLOAD_CHUNK), recalculate: false }
+        });
+        saved += Number(json?.saved_count) || 0;
       }
+      const skipped = parsedRows.length - records.length;
+      setDbSyncSuccess(true);
+      setDbSyncMessage({
+        type: 'success',
+        text: `${saved} record tersimpan di database` + (skipped > 0 ? ` (${skipped} record galat sensor dilewati).` : '.')
+      });
+      if (onRefresh) onRefresh();
     } catch (err) {
-      alert('Terjadi kesalahan saat menyimpan data: ' + err.message);
+      setDbSyncMessage({
+        type: 'error',
+        text: `Gagal menyimpan data${saved > 0 ? ` (sebagian sudah tersimpan: ${saved} record)` : ''}: ${err.message}`
+      });
     } finally {
       setIsSubmittingToDb(false);
     }
@@ -376,10 +457,10 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
   // Ringkasan Statistik
   const stats = useMemo(() => {
     if (parsedRows.length === 0) return { minWl: 0, maxWl: 0, startTime: '--', endTime: '--' };
-    const levels = parsedRows.map(r => r.waterLevelCm);
+    const levels = parsedRows.map(r => r.waterLevelCm).filter(v => v != null);
     return {
-      minWl: Math.min(...levels),
-      maxWl: Math.max(...levels),
+      minWl: levels.length ? levels.reduce((a, b) => Math.min(a, b)) : 0,
+      maxWl: levels.length ? levels.reduce((a, b) => Math.max(a, b)) : 0,
       startTime: parsedRows[0].timeFull,
       endTime: parsedRows[parsedRows.length - 1].timeFull
     };
@@ -452,7 +533,7 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
           type="file"
           ref={fileInputRef}
           onChange={handleFileUpload}
-          accept=".csv,.txt,.dat"
+          accept=".csv,.txt"
           style={{ display: 'none' }}
         />
 
@@ -506,7 +587,7 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
                 {isDragOver ? 'Lepaskan Berkas Log SD Card di Sini' : 'Klik atau Seret Berkas Log SD Card ke Sini'}
               </h3>
               <p style={{ fontSize: '0.82rem', color: isDragOver ? '#0284c7' : '#64748b', fontWeight: isDragOver ? 700 : 400, margin: 0 }}>
-                {isDragOver ? 'Berkas akan langsung dibaca dan dikonversi otomatis' : 'Mendukung berkas rekaman harian dari MicroSD (*.csv, *.txt, *.dat)'}
+                {isDragOver ? 'Berkas akan langsung dibaca dan dikonversi otomatis' : 'Mendukung berkas harian MicroSD format TF1 (*.txt) dan CSV lama (*.csv)'}
               </p>
             </div>
 
@@ -560,9 +641,14 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
                     <span className="badge badge-emerald" style={{ fontSize: '0.7rem' }}>
                       {parsedRows.length} Baris Terkonversi
                     </span>
+                    <span className="badge badge-navy" style={{ fontSize: '0.7rem' }}>
+                      {tf1Meta ? 'Format TF1' : 'CSV Lama'}
+                    </span>
                   </div>
                   <span style={{ fontSize: '0.78rem', color: '#64748b' }}>
                     Ukuran: {(fileSize / 1024).toFixed(1)} KB &bull; Parameter: {sensorHeightCm} cm
+                    {tf1Meta?.deviceId ? <> &bull; Perangkat: <strong className="mono-text">{tf1Meta.deviceId}</strong></> : null}
+                    {tf1Meta?.sensorHeightMm != null ? <> &bull; H di berkas: {(tf1Meta.sensorHeightMm / 10).toFixed(1)} cm</> : null}
                   </span>
                 </div>
               </div>
@@ -576,6 +662,39 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
                 Ganti Berkas
               </button>
             </div>
+
+            {/* Catatan khusus berkas TF1 */}
+            {tf1Meta && (() => {
+              const notes = [];
+              if (tf1Meta.deviceId && tf1Meta.deviceId !== device?.device_id) {
+                notes.push(`Berkas berasal dari perangkat ${tf1Meta.deviceId}, berbeda dengan stasiun ini (${device?.device_id}).`);
+              }
+              if (tf1Meta.sensorHeightMm != null && Math.abs(tf1Meta.sensorHeightMm / 10 - sensorHeightCm) >= 0.5) {
+                notes.push(`H saat perekaman (${(tf1Meta.sensorHeightMm / 10).toFixed(1)} cm) berbeda dengan H server (${sensorHeightCm.toFixed(1)} cm). TMA memakai hasil hitungan perangkat.`);
+              }
+              if (tf1Meta.errorCount > 0) {
+                notes.push(`${tf1Meta.errorCount} record berisi galat sensor (tidak disimpan ke database bila tanpa nilai).`);
+              }
+              if (tf1Meta.unsyncedCount > 0) {
+                notes.push(`${tf1Meta.unsyncedCount} record dengan jam belum sinkron dilewati.`);
+              }
+              if (tf1Meta.invalidCount > 0) {
+                notes.push(`${tf1Meta.invalidCount} baris tidak terbaca dilewati.`);
+              }
+              if (notes.length === 0) return null;
+              return (
+                <div style={{
+                  background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px',
+                  padding: '12px 16px', marginBottom: '20px', display: 'flex', gap: '10px',
+                  fontSize: '0.8rem', color: '#92400e'
+                }}>
+                  <AlertTriangle size={17} style={{ flexShrink: 0, marginTop: '1px' }} />
+                  <ul style={{ margin: 0, paddingLeft: '16px', lineHeight: 1.55 }}>
+                    {notes.map((n) => <li key={n}>{n}</li>)}
+                  </ul>
+                </div>
+              );
+            })()}
 
             {/* Panel Ringkasan Rentang & TMA */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px', marginBottom: '22px' }}>
@@ -645,10 +764,10 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
                   onClick={handleDownloadCsv}
                   className="btn btn-secondary"
                   style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '9px 16px', fontWeight: 700 }}
-                  title="Unduh format CSV Spreadsheet"
+                  title="Unduh CSV: tanggal, jam_wib, jarak_cm, tma_cm, error"
                 >
                   <FileSpreadsheet size={16} />
-                  <span>Unduh CSV Spreadsheet</span>
+                  <span>Unduh CSV</span>
                 </button>
 
                 {/* Simpan ke Database Server */}
@@ -673,6 +792,19 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
                 </button>
               </div>
             </div>
+
+            {dbSyncMessage && (
+              <div style={{
+                marginTop: '-12px', marginBottom: '20px', padding: '10px 14px', borderRadius: '8px',
+                display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.82rem', fontWeight: 600,
+                background: dbSyncMessage.type === 'success' ? '#ecfdf5' : '#fef2f2',
+                border: `1px solid ${dbSyncMessage.type === 'success' ? '#a7f3d0' : '#fecaca'}`,
+                color: dbSyncMessage.type === 'success' ? '#059669' : '#dc2626'
+              }}>
+                {dbSyncMessage.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+                <span>{dbSyncMessage.text}</span>
+              </div>
+            )}
 
             {/* ========================================================= */}
             {/* 4. TABEL PRATINJAU RINGKAS */}
@@ -722,8 +854,10 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
                 <thead>
                   <tr>
                     <th>Waktu (WIB)</th>
+                    <th>Jarak Sensor (cm)</th>
                     <th>Tinggi Muka Air (m)</th>
                     <th>Tinggi Muka Air (cm)</th>
+                    <th>Status</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -732,11 +866,23 @@ export default function OfflineConversionTab({ device, authToken, onRefresh }) {
                       <td className="mono-text" style={{ fontSize: '0.8rem', fontWeight: 600 }}>
                         {row.timeFull}
                       </td>
+                      <td className="mono-text" style={{ color: '#334155', fontSize: '0.84rem' }}>
+                        {row.rawDistanceCm != null ? `${row.rawDistanceCm.toFixed(1)} cm` : '--'}
+                      </td>
                       <td className="mono-text" style={{ fontWeight: 800, color: '#003882', fontSize: '0.86rem' }}>
-                        {row.waterLevelM.toFixed(3)} m
+                        {row.waterLevelCm != null ? `${(row.waterLevelCm / 100).toFixed(3)} m` : '--'}
                       </td>
                       <td className="mono-text" style={{ fontWeight: 700, color: '#0369a1', fontSize: '0.86rem' }}>
-                        {row.waterLevelCm.toFixed(1)} cm
+                        {row.waterLevelCm != null ? `${row.waterLevelCm.toFixed(1)} cm` : '--'}
+                      </td>
+                      <td style={{ fontSize: '0.74rem', fontWeight: 700 }}>
+                        {row.err ? (
+                          <span style={{ color: '#dc2626' }} title={TF1_ERROR_LABELS[row.err] || row.err}>
+                            {row.err}{TF1_ERROR_LABELS[row.err] ? ` - ${TF1_ERROR_LABELS[row.err]}` : ''}
+                          </span>
+                        ) : (
+                          <span style={{ color: '#059669' }}>OK</span>
+                        )}
                       </td>
                     </tr>
                   ))}

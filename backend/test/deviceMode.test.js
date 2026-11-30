@@ -301,3 +301,13 @@ test('TestReadingBuffer: maksimal kapasitas, terbaru dulu, per perangkat', () =>
   assert.deepEqual(buf.list('B', 50), [{ i: 'b' }]);
   assert.deepEqual(buf.list('C', 50), []);
 });
+
+test('reconcile: uji dari web lokal (desired normal sudah diterapkan) tidak dihentikan server', () => {
+  const dev = device({ desired_applied_at: new Date(NOW - 60000) });
+  assert.deepEqual(m.reconcile(dev, { mode: 'test', interval_sec: 900 }, NOW), { command: null, markApplied: false });
+});
+
+test('reconcile: "Akhiri uji" dari web (desired normal baru) tetap menghentikan uji', () => {
+  const r = m.reconcile(device(), { mode: 'test', interval_sec: 900 }, NOW);
+  assert.equal(r.command.mode, 'normal');
+});

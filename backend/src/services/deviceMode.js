@@ -298,6 +298,12 @@ function reconcile(device, reported, nowMs = Date.now()) {
     return { command: buildSetModeCommand(deviceId, eff, nowMs), markApplied: false };
   }
 
+  // Uji dimulai dari web lokal perangkat (desired 'normal' sudah diterapkan
+  // sebelumnya): biarkan berjalan, perangkat kembali normal sendiri saat
+  // durasinya habis. Hanya desired normal yang BARU (tombol "Akhiri uji" /
+  // ganti interval dari web) yang boleh menghentikannya.
+  if (reported.mode === 'test' && eff.applied) return none;
+
   if (isInSync(eff, reported)) {
     return { command: null, markApplied: device.desired_mode !== 'test' && !eff.applied };
   }

@@ -24,6 +24,7 @@ struct DeviceSettings {
   float offsetCm;
   float slope;
   uint32_t samplingIntervalSec;
+  uint8_t minGoodFrames;  // Mode uji: frame normal minimal per detik agar blind spot diabaikan
   char passHash[65];
   bool isProvisioned;
 };
@@ -39,6 +40,8 @@ struct TelemetrySnapshot {
   uint32_t sampleEpoch; // 0 = jam belum sinkron
   uint32_t sampleSeq;   // Naik tiap pembacaan; JS memakai ini agar sampel tidak dobel
   float spreadCm;
+  uint8_t framesSeen, framesBlind, framesGood;  // Mode uji: isi frame detik ini
+  bool blindOverridden;
 };
 
 class WebServerManager {
@@ -86,7 +89,13 @@ public:
   //  `cmdId` = id perintah MQTT pemicu ("" bila dari tombol web / serial),
   //  dipakai untuk cmd/ack saat mode uji berakhir karena waktunya habis.
   void startTestMode(uint32_t durationSec, const char *cmdId);
-  void stopTestMode();
+  // why: "web" / "server" / "serial" / "sleep" - ditampilkan di portal.
+  void stopTestMode(const char *why);
+  // Uji dimulai dari web lokal / Serial (bukan perintah server).
+  bool isLocalTest() { return isTestModeActive() && testCmdId[0] == 0; }
+  const char *getTestEndReason() const { return testEndWhy; }
+  uint8_t getBlindLevel() const { return settings.minGoodFrames; }
+  void setBlindLevel(uint8_t level);
   bool isTestModeActive();
   // True SEKALI ketika mode uji berakhir karena waktunya habis (bukan dihentikan).
   bool consumeTestExpired();
@@ -129,6 +138,7 @@ private:
   bool testExpired;
   unsigned long testEndMs;
   char testCmdId[17];
+  const char *testEndWhy = "";
   volatile bool sensorHeldOff = false;
 
   void setupRoutes();

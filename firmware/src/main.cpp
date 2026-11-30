@@ -154,7 +154,7 @@ static LogRecord makeRecord(const A16Reading &reading, bool alignMinute) {
   return rec;
 }
 
-static void updateWebSnapshot(const LogRecord &rec, const char *source, float spreadCm) {
+static void updateWebSnapshot(const LogRecord &rec, const char *source, const A16Reading &reading) {
   static uint32_t seq = 0;
   TelemetrySnapshot snap;
   memset(&snap, 0, sizeof(snap));
@@ -165,7 +165,11 @@ static void updateWebSnapshot(const LogRecord &rec, const char *source, float sp
   strncpy(snap.source, source, sizeof(snap.source) - 1);
   snap.sampleEpoch = rec.timestamp;
   snap.sampleSeq = ++seq;
-  snap.spreadCm = spreadCm;
+  snap.spreadCm = reading.spreadCm;
+  snap.framesSeen = reading.framesSeen;
+  snap.framesBlind = reading.framesBlind;
+  snap.framesGood = reading.framesGood;
+  snap.blindOverridden = reading.blindOverridden;
   webServerMgr.updateTelemetry(snap);
 }
 
@@ -232,17 +236,45 @@ static void doRemoteRestart() {
 // Mode uji inline dari siklus bangun (tanpa ESP.restart, tanpa web server):
 // sensor tetap ON, baca tiap 1 dtk, publish `data` source test, TANPA tulis
 // SD dan TANPA tunggu ack, sambil memproses `cmd`.
+// Terapkan permintaan daya sensor (tombol web lokal / dashboard / serial).
+// HANYA dipanggil dari task yang membaca sensor: tombol cuma mengubah flag,
+// karena powerOn/powerOff memanggil end()/begin() UART - bila dijalankan dari
+// task lain (core lain) di tengah readFastSample(), driver UART rusak dan
+// pembacaan berikutnya timeout (TO) beruntun.
+// keepOn = true (mode uji 1 Hz): sensor dibiarkan menyala. keepOn = false
+// (pembacaan berinterval): sensor hanya menyala saat membaca, sama seperti
+// siklus deep sleep, jadi di sela pembacaan tidak dinyalakan di sini.
+static void applySensorPower(bool keepOn) {
+  if (webServerMgr.isSensorHeldOff()) {
+    if (sensor.isPowered()) {
+      sensor.powerOff();
+      Serial.println("[SENSOR] Daya OFF (permintaan manual)");
+    }
+    return;
+  }
+  if (keepOn && !sensor.isPowered()) sensor.powerOn();
+}
+
+// Mode uji: satu bacaan per detik dengan sensor menyala terus.
+static A16Reading readTestSample() {
+  applySensorPower(true);
+  sensor.setMinGoodFrames(webServerMgr.getSettings().minGoodFrames);
+  return sensor.readFastSample();
+}
+
 static void runInlineTestMode() {
   Serial.printf("[TEST MODE] Mulai stream 1 detik (%d dtk) dari perintah server.\n",
     webServerMgr.getRemainingTestSec());
-  sensor.powerOn();
+  applySensorPower(true);
   unsigned long nextMs = millis();
   while (webServerMgr.isTestModeActive() && !mqttMgr.isRestartRequested()) {
     mqttMgr.loop();
     feedWatchdog();
     if ((long)(millis() - nextMs) >= 0) {
-      nextMs += 1000;
-      LogRecord rec = makeRecord(sensor.readFastSample(), false);
+      // Tidak mengejar ketertinggalan: dua bacaan beruntun di detik yang sama
+      // hanya menguras buffer UART dan menghasilkan TO palsu.
+      nextMs = millis() + 1000;
+      LogRecord rec = makeRecord(readTestSample(), false);
       mqttMgr.publishData(rec, true);
       printRecord("UJI", rec);
     }
@@ -269,17 +301,20 @@ void samplingTask(void *pvParameters) {
     const uint32_t intervalSec = webServerMgr.getSettings().samplingIntervalSec;
     readingCount++;
 
-    // Sensor dinyalakan kembali kecuali sengaja dimatikan manual (tombol
-    // web lokal / dashboard / serial) untuk troubleshooting.
-    if (!sensor.isPowered() && !webServerMgr.isSensorHeldOff()) sensor.powerOn();
-
     A16Reading reading;
     if (inTestMode) {
-      reading = sensor.readFastSample();
+      reading = readTestSample();
     } else {
+      // Sama seperti siklus lapangan: ON -> baca -> OFF. Versi sebelumnya
+      // membiarkan sensor menyala terus di mode portal, sehingga A16 bisa
+      // tertahan di zona buta setelah penghalang diangkat.
       Serial.printf("\n[SIKLUS #%d] Sampling sensor (interval %lu dtk)...\n",
         readingCount, (unsigned long)intervalSec);
+      applySensorPower(false);
+      const bool manualOff = webServerMgr.isSensorHeldOff();
+      if (!manualOff) sensor.powerOn();
       reading = sensor.readFilteredDistance(9);
+      if (!manualOff) sensor.powerOff();
     }
     LogRecord rec = makeRecord(reading, !inTestMode);
 
@@ -298,7 +333,7 @@ void samplingTask(void *pvParameters) {
       mqttMgr.publishData(rec, false);
       printRecord("SIKLUS", rec);
     }
-    updateWebSnapshot(rec, inTestMode ? "test" : "live", reading.spreadCm);
+    updateWebSnapshot(rec, inTestMode ? "test" : "live", reading);
 
     if (inTestMode) {
       vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(1000));
@@ -316,6 +351,7 @@ void samplingTask(void *pvParameters) {
       while (waitMs > 0 && !webServerMgr.isTestModeActive()) {
         int chunk = (waitMs > 200) ? 200 : waitMs;
         vTaskDelay(pdMS_TO_TICKS(chunk));
+        applySensorPower(webServerMgr.isTestModeActive());  // Tombol daya langsung terasa
         waitMs -= chunk;
       }
       lastWakeTime = xTaskGetTickCount();
@@ -617,14 +653,12 @@ void loop() {
       webServerMgr.extendPortalWindow();
     } else if (c == 'q' || c == 'Q') {
       Serial.println("\n[SERIAL CMD] Menghentikan mode uji...");
-      webServerMgr.stopTestMode();
+      webServerMgr.stopTestMode("serial");
     } else if (c == '1' || c == 'p' || c == 'P') {
-      webServerMgr.setSensorHeldOff(false);
-      sensor.powerOn();
+      webServerMgr.setSensorHeldOff(false);  // Diterapkan task sampling
       Serial.println("\n[SERIAL CMD] Sakelar Daya Sensor: ON (Aktif)");
     } else if (c == '0' || c == 'o' || c == 'O') {
       webServerMgr.setSensorHeldOff(true);
-      sensor.powerOff();
       Serial.println("\n[SERIAL CMD] Sakelar Daya Sensor: OFF (Mati)");
     } else if (c == '?' || c == 'h' || c == 'H') {
       Serial.println("\n--- BANTUAN PERINTAH SERIAL TERRAFLOW ---");

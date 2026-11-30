@@ -23,6 +23,9 @@ struct A16Reading {
   float spreadCm;               // Sebaran sampel (max - min) untuk analisa sudut & kestabilan
   String errorMsg;              // Error description if invalid
   uint8_t rawHex[4];            // 4-byte raw frame [0xFF, H, L, SUM] seperti di sensor_test.cpp
+  // Mode uji (readFastSample): isi frame dalam detik ini, untuk portal
+  uint8_t framesSeen = 0, framesBlind = 0, framesGood = 0;
+  bool blindOverridden = false; // Frame zona buta diabaikan karena cukup frame normal
 };
 
 class SensorA16 {
@@ -46,6 +49,7 @@ public:
   void powerCycle();
   
   int getConsecutiveFailures() const { return consecutiveFails; }
+  void setMinGoodFrames(uint8_t n) { minGoodFrames = n < 1 ? 1 : n; }
   void resetFailureCount() { consecutiveFails = 0; }
   bool isPowered() const { return powerState; }
   // markUartDirty() dihapus: satu-satunya pemanggilnya adalah
@@ -53,6 +57,7 @@ public:
 
 private:
   int consecutiveFails;
+  uint8_t minGoodFrames = 1;
   bool uartActive;
   bool powerState;
   std::vector<float> fastHistory;

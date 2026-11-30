@@ -251,7 +251,16 @@ void MqttManager::handleCommand(JsonDocument &doc) {
           status = "error";
         }
       }
-      if (strcmp(status, "applied") == 0) webServerMgr.stopTestMode();
+      // Uji yang dimulai teknisi dari web lokal tidak dihentikan server
+      // (server bisa saja belum tahu uji itu ada); interval tetap diterapkan
+      // dan uji berakhir sendiri saat durasinya habis.
+      if (strcmp(status, "applied") == 0) {
+        if (webServerMgr.isLocalTest()) {
+          Serial.println("[CMD] set_mode normal: uji lokal sedang berjalan - dibiarkan sampai selesai.");
+        } else {
+          webServerMgr.stopTestMode("server");
+        }
+      }
     } else if (strcmp(mode, "test") == 0) {
       uint32_t dur = doc["duration_sec"] | 0UL;
       if (dur >= TEST_DURATION_MIN_SEC && dur <= TEST_DURATION_MAX_SEC) {
@@ -282,10 +291,9 @@ void MqttManager::handleCommand(JsonDocument &doc) {
     const bool awake = webServerMgr.isTestModeActive() || webServerMgr.isPortalWindowActive();
     if (awake && doc["on"].is<bool>()) {
       const bool on = doc["on"].as<bool>();
+      // Hanya flag: daya diubah oleh task pembaca sensor (lihat applySensorPower)
       webServerMgr.setSensorHeldOff(!on);
-      if (on) sensor.powerOn();
-      else sensor.powerOff();
-      Serial.printf("[CMD] Daya sensor: %s\n", sensor.isPowered() ? "ON" : "OFF");
+      Serial.printf("[CMD] Daya sensor diminta: %s\n", on ? "ON" : "OFF");
     } else {
       status = "error";
     }
@@ -492,7 +500,7 @@ bool MqttManager::publishDiagnostics(const BootStats &stats, uint32_t pendingCou
   doc["write_fail_count"] = sdLogger.getWriteFailCount();
   doc["sensor_ok"] = (sensor.getConsecutiveFailures() == 0);
   doc["sensor_fail_streak"] = sensor.getConsecutiveFailures();
-  doc["sensor_power_on"] = sensor.isPowered();
+  doc["sensor_power_on"] = !webServerMgr.isSensorHeldOff();  // Pilihan pengguna, bukan pin sesaat
   if (sensorError && sensorError[0] && strcmp(sensorError, "0") != 0) {
     doc["sensor_error"] = sensorError;
   }

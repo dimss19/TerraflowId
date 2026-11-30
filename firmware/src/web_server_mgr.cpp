@@ -26,6 +26,12 @@ static const char DEFAULT_PASS_HASH[] =
 // EMBEDDED LIGHTWEIGHT HTML/CSS/JS (FLASH PROGMEM)
 // ============================================================
 
+// Auto strip Serial Number (dipakai halaman Aktivasi, Login, Pengaturan):
+// cukup ketik angkanya, mis. "2610001" atau "tfawlr2610001" -> TF-AWLR-2610-001.
+// Format lain (SN lama) dibiarkan apa adanya, hanya dijadikan huruf besar.
+// Saat menghapus tidak diformat agar tanda strip bisa dihapus.
+#define SN_FMT_JS R"rawliteral(function snFmt(v){var u=v.toUpperCase().trim(),r=u.replace(/[^A-Z0-9]/g,'');var b=r.indexOf('TFAWLR')===0?r.slice(6):(/^[0-9]+$/.test(r)?r:null);if(b===null||!/^[0-9]*$/.test(b))return u;if(!b)return r==='TFAWLR'?'TF-AWLR-':u;return 'TF-AWLR-'+b.slice(0,4)+(b.length>4?'-'+b.slice(4):'');}function snAuto(id){var el=document.getElementById(id);if(!el)return;el.addEventListener('input',function(e){if(e.inputType&&e.inputType.indexOf('delete')===0)return;el.value=snFmt(el.value);});el.addEventListener('blur',function(){el.value=snFmt(el.value);});})rawliteral"
+
 static const char SETUP_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -72,7 +78,8 @@ button.submit:hover{background:#0369a1}
 <div class="err" id="se"></div>
 <div class="ok" id="sok"></div>
 </div>
-<script>
+<script>)rawliteral" SN_FMT_JS R"rawliteral(
+snAuto('sn');
 function toggleAdv(){var a=document.getElementById('adv');a.style.display=(a.style.display==='block'?'none':'block');}
 document.getElementById('sf').onsubmit=function(ev){
   ev.preventDefault();
@@ -139,7 +146,8 @@ button:hover{background:#0369a1}
 </form>
 <div class="err" id="e"></div>
 </div>
-<script>
+<script>)rawliteral" SN_FMT_JS R"rawliteral(
+snAuto('p');
 document.getElementById('f').onsubmit=function(ev){
   ev.preventDefault();
   var e=document.getElementById('e'),b=document.getElementById('subBtn');
@@ -211,6 +219,7 @@ nav a.a{background:#334155;color:#38bdf8;border-left:3px solid #38bdf8;font-weig
 button{background:#0284c7;color:#fff;border:none;padding:9px 16px;border-radius:7px;font-weight:700;font-size:13px;cursor:pointer}
 button:disabled{opacity:.6}
 .btn-ok{background:#10b981}.btn-stop{background:#dc2626}.btn-sm{padding:5px 10px;font-size:11px;margin-top:6px}
+.bl{background:#334155;flex:1}.bl.on{background:#0284c7;box-shadow:0 0 0 2px #38bdf8}
 .done{margin-top:14px;display:none;background:#064e3b;border:1px solid #059669;border-radius:8px;padding:12px;font-size:13px;color:#a7f3d0}
 @media(max-width:640px){
 body{flex-direction:column}
@@ -240,7 +249,7 @@ nav a{flex:1 1 auto;text-align:center;padding:10px 8px;font-size:13px}
 <div class="hero">
 <div class="label">Jarak Sensor ke Permukaan Air</div>
 <div class="val" id="dist">--<span>cm</span></div>
-<div class="sub">TMA: <b id="tma">-- cm</b> &middot; <span id="errTxt">--</span></div>
+<div class="sub"><span id="errTxt">--</span></div>
 <div class="sub" style="font-size:12px;margin-top:4px" id="lastTs">Pembacaan terakhir: --</div>
 </div>
 
@@ -258,33 +267,43 @@ nav a{flex:1 1 auto;text-align:center;padding:10px 8px;font-size:13px}
 <div class="row">
 <div>
 <h3>Uji &amp; Kalibrasi</h3>
-<p>Stream 1 detik selama 1 menit untuk cek kestabilan pantulan. Median jarak bisa disimpan sebagai tinggi sensor H (jarak sensor ke titik nol TMA).</p>
+<p>Stream 1 detik selama 1 menit untuk cek kestabilan pantulan.</p>
 </div>
 <div class="row"><b id="countdown" style="display:none;color:#facc15;font-family:monospace">60 dtk</b>
 <button id="btnTest" onclick="toggleTest()">Mulai Uji 1 Menit</button></div>
 </div>
 <div class="stats" id="stats" style="display:none">
-<div class="stat"><small>Median Jarak</small><div id="median" style="color:#facc15">-- cm</div></div>
-<div class="stat"><small>Sebaran (max-min)</small><div id="spread" style="color:#38bdf8">-- cm</div></div>
+<div class="stat"><small>Jarak saat ini</small><div id="curD" style="color:#facc15">-- cm</div></div>
+<div class="stat"><small>Sebaran 10 dtk (max-min)</small><div id="spread" style="color:#38bdf8">-- cm</div></div>
 <div class="stat"><small>Sampel</small><div id="count">0</div></div>
+<div class="stat"><small>Frame detik ini</small><div id="frNow" style="font-size:13px">--</div></div>
+<div class="stat"><small>Blind diabaikan / tetap blind</small><div id="frSum">0 / 0</div></div>
 </div>
 <div class="done" id="doneBox">
-Uji selesai. Median jarak: <b id="finalH" style="color:#fff">-- cm</b>
-<div style="margin-top:8px"><button id="btnSaveH" class="btn-ok" onclick="saveH()">Simpan sebagai H</button></div>
+Uji selesai<span id="endWhy"></span>. Jarak terakhir: <b id="finalH" style="color:#fff">-- cm</b>
+</div>
+<div style="margin-top:14px;border-top:1px solid #1e3a5f;padding-top:12px">
+<small style="color:#94a3b8;font-size:12px;font-weight:700">DETEKSI BLIND SPOT (&le; 50 cm)</small>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+<button id="bl1" class="bl" onclick="setBlind(1)">Ringan</button>
+<button id="bl2" class="bl" onclick="setBlind(2)">Sedang</button>
+<button id="bl3" class="bl" onclick="setBlind(3)">Berat</button>
+</div>
+<p id="blTxt" style="margin-top:6px">--</p>
 </div>
 </div>
 </div>
 <script>
 var ERR={'NE':'Tanpa pantulan (no echo)','TO':'Sensor tidak merespons','CK':'Checksum gagal','OR':'Di luar jangkauan','ER':'Error sensor'};
 var MQRC={'-4':'server tidak menjawab','-3':'koneksi terputus','-2':'server tak terjangkau','-1':'terputus','1':'protokol ditolak','2':'ID ditolak','3':'broker tidak tersedia','4':'user/password salah','5':'tidak diizinkan'};
-var testOn=false,samples=[],lastSeq=-1,pollTimer=null,pollMs=0;
+var testOn=false,samples=[],lastSeq=-1,pollTimer=null,pollMs=0,reqNo=0,minReq=0,nOvr=0,nBlind=0;
+var WHY={'expired':'','web':' (dihentikan dari tombol)','server':' (dihentikan perintah server)','serial':' (dihentikan dari Serial)','sleep':' (perangkat tidur)'};
 function ah(){var t=sessionStorage.getItem('st');return t?{'X-Session':t}:{};}
 function post(url,body){
   return fetch(url,{method:'POST',headers:Object.assign({'Content-Type':'application/x-www-form-urlencoded'},ah()),credentials:'same-origin',body:body||''})
   .then(function(r){if(r.status===401){location='/login';return null;}return r.json();});
 }
 function setTxt(id,t,cls){var e=document.getElementById(id);e.textContent=t;if(cls!=null)e.className='v '+cls;}
-function median(a){var s=a.slice().sort(function(x,y){return x-y;});return s[Math.floor(s.length/2)];}
 function fmtInterval(s){return s%3600===0?(s/3600)+' jam':s%60===0?(s/60)+' menit':s+' dtk';}
 
 function sleepNow(){
@@ -306,7 +325,7 @@ function togglePwr(){
   .catch(function(){b.disabled=false;});
 }
 function showPwr(on){
-  pwrOn=!!on;setTxt('pwr',on?'MENYALA':'DIMATIKAN',on?'ok':'bad');
+  pwrOn=!!on;setTxt('pwr',on?'AKTIF':'DIMATIKAN MANUAL',on?'ok':'bad');
   var b=document.getElementById('btnPwr');b.textContent=on?'Matikan Sensor':'Nyalakan Sensor';b.className='btn-sm '+(on?'btn-stop':'btn-ok');
 }
 function toggleTest(){
@@ -315,33 +334,38 @@ function toggleTest(){
   post('/api/test-mode','enable='+(en?'1':'0')+'&duration=60').then(function(d){
     b.disabled=false;
     if(!d)return;
-    if(en){samples=[];lastSeq=-1;document.getElementById('doneBox').style.display='none';}
+    if(en){samples=[];lastSeq=-1;nOvr=0;nBlind=0;document.getElementById('frSum').textContent='0 / 0';document.getElementById('doneBox').style.display='none';}
+    minReq=reqNo+1;  // Abaikan jawaban status yang dikirim sebelum tombol ditekan
     u();
   }).catch(function(){b.disabled=false;});
 }
 function showStats(){
   if(!samples.length)return;
-  var mn=Math.min.apply(null,samples),mx=Math.max.apply(null,samples);
-  document.getElementById('median').textContent=median(samples).toFixed(1)+' cm';
+  var w=samples.slice(-10),mn=Math.min.apply(null,w),mx=Math.max.apply(null,w);
+  document.getElementById('curD').textContent=samples[samples.length-1].toFixed(1)+' cm';
   document.getElementById('spread').textContent=(mx-mn).toFixed(1)+' cm';
   document.getElementById('count').textContent=samples.length;
 }
-function endTest(){
+function endTest(why){
   testOn=false;
+  document.getElementById('endWhy').textContent=WHY[why]||'';
   var b=document.getElementById('btnTest');b.textContent='Mulai Uji 1 Menit';b.className='';
   document.getElementById('countdown').style.display='none';
   if(samples.length>=5){
-    document.getElementById('finalH').textContent=median(samples).toFixed(1)+' cm';
+    var mn=Math.min.apply(null,samples),mx=Math.max.apply(null,samples);
+    document.getElementById('finalH').textContent=samples[samples.length-1].toFixed(1)+' cm (min '+mn.toFixed(1)+', maks '+mx.toFixed(1)+')';
     document.getElementById('doneBox').style.display='block';
   }
 }
-function saveH(){
-  if(!samples.length)return;
-  var h=median(samples);
-  var b=document.getElementById('btnSaveH');b.disabled=true;b.textContent='Menyimpan...';
-  post('/api/settings','height='+h.toFixed(1)).then(function(d){
-    b.disabled=false;b.textContent=(d&&d.ok)?'Tersimpan: H = '+h.toFixed(1)+' cm':'Gagal menyimpan';
-  }).catch(function(){b.disabled=false;b.textContent='Simpan sebagai H';});
+var BL={1:'Ringan: 1 frame normal dalam sedetik sudah dianggap normal. Paling cepat pulih setelah penghalang hilang.',
+2:'Sedang: perlu 2 frame normal dalam sedetik. Gema nyasar tunggal diabaikan.',
+3:'Berat: perlu 3 frame normal dalam sedetik. Paling aman bila air bisa naik dekat sensor.'};
+function showBlind(l){
+  for(var i=1;i<=3;i++)document.getElementById('bl'+i).className='bl'+(i===l?' on':'');
+  document.getElementById('blTxt').textContent=BL[l]||'--';
+}
+function setBlind(l){
+  post('/api/blind-level','level='+l).then(function(d){if(d&&d.ok)showBlind(d.blind_level);});
 }
 function apply(d){
   document.getElementById('devId').textContent=d.device_id||'--';
@@ -352,7 +376,6 @@ function apply(d){
   var dist=document.getElementById('dist');
   if(d.distance!=null){dist.innerHTML=Number(d.distance).toFixed(1)+'<span>cm</span>';}
   else{dist.innerHTML='--<span>cm</span>';}
-  document.getElementById('tma').textContent=d.water_level!=null?Number(d.water_level).toFixed(1)+' cm':'-- cm';
   var et=document.getElementById('errTxt');
   if(d.source==='standby'){et.textContent='Menunggu pembacaan pertama';et.className='';}
   else if(d.err&&d.err!=='0'){et.textContent=ERR[d.err]||d.err;et.className='bad';}
@@ -382,13 +405,20 @@ function apply(d){
     if(d.source==='test'&&d.sample_seq!==lastSeq){
       lastSeq=d.sample_seq;
       if(d.distance!=null){samples.push(Number(d.distance));if(samples.length>120)samples.shift();}
+      if(d.fr_all!=null){
+        document.getElementById('frNow').textContent=d.fr_all+' frame: '+d.fr_blind+' buta, '+d.fr_good+' normal'+(d.fr_ovr?' -> pakai normal':(d.fr_blind>0&&d.err!=='0'?' -> blind':''));
+        if(d.fr_ovr)nOvr++;else if(d.fr_blind>0&&d.err!=='0')nBlind++;
+        document.getElementById('frSum').textContent=nOvr+' / '+nBlind;
+      }
       showStats();
     }
-  }else if(testOn){endTest();}
+  }else if(testOn){endTest(d.test_end);}
+  if(d.blind_level)showBlind(d.blind_level);
   setPoll(d.test_mode?1000:5000);
 }
 function u(retry){
   if(document.hidden)return;
+  var my=++reqNo;
   fetch('/api/status',{headers:retry?{}:ah(),credentials:'same-origin',cache:'no-store'})
   .then(function(r){
     if(r.status===401){
@@ -400,6 +430,7 @@ function u(retry){
   }).then(function(d){
     if(!d)return;
     if(d.token)sessionStorage.setItem('st',d.token);
+    if(my<minReq)return;  // Jawaban lama (sebelum Mulai/Hentikan Uji) - jangan timpa status
     apply(d);
   }).catch(function(){});
 }
@@ -478,13 +509,6 @@ nav a{flex:1 1 auto;text-align:center;padding:10px 8px;font-size:13px}
 
 <details>
 <summary>Lanjutan</summary>
-<label>Tinggi sensor H (cm)</label>
-<input id="height" type="number" step="0.1">
-<div class="hint">TMA = H - (jarak x slope + offset). H juga bisa diisi dari kartu Uji &amp; Kalibrasi.</div>
-<label>Offset (cm)</label>
-<input id="offset" type="number" step="0.1">
-<label>Slope</label>
-<input id="slope" type="number" step="0.0001">
 <label>Broker MQTT (host)</label>
 <input id="mq_host" maxlength="64">
 <label>Port MQTT</label>
@@ -506,7 +530,8 @@ nav a{flex:1 1 auto;text-align:center;padding:10px 8px;font-size:13px}
 <div class="hint" style="color:#fca5a5">Menghapus Serial Number, WiFi, dan seluruh pengaturan. Perangkat kembali ke mode aktivasi (SSID <b>TerraFlow-Setup</b>). Data di MicroSD tidak dihapus.</div>
 <button type="button" onclick="factoryReset()" style="background:#dc2626;margin-top:12px">Reset Pabrik</button>
 </div>
-<script>
+<script>)rawliteral" SN_FMT_JS R"rawliteral(
+snAuto('dev_id');
 function ah(){var t=sessionStorage.getItem('st');return t?{'X-Session':t}:{};}
 function val(id,v){document.getElementById(id).value=(v==null?'':v);}
 function load(){
@@ -516,7 +541,7 @@ function load(){
   }).then(function(d){
     if(!d)return;
     val('dev_id',d.dev_id);val('dev_name',d.dev_name);val('wf_ssid',d.wf_ssid);
-    val('samp_min',d.samp_min);val('height',d.height);val('offset',d.offset);val('slope',d.slope);
+    val('samp_min',d.samp_min);
     val('mq_host',d.mq_host);val('mq_port',d.mq_port);val('mq_user',d.mq_user);
   }).catch(function(){});
 }
@@ -547,7 +572,7 @@ function save(){
   var mins=parseInt(document.getElementById('samp_min').value,10);
   if(!(mins>=1&&mins<=1440)){m.textContent='Interval harus 1 - 1440 menit';m.className='msg er';return;}
   b.disabled=true;b.textContent='Menyimpan...';m.className='msg';
-  var ks=['dev_id','dev_name','samp_min','height','offset','slope','wf_ssid','wf_pass','mq_host','mq_port','mq_user','mq_pass'];
+  var ks=['dev_id','dev_name','samp_min','wf_ssid','wf_pass','mq_host','mq_port','mq_user','mq_pass'];
   var params=ks.map(function(k){return k+'='+encodeURIComponent(document.getElementById(k).value);});
   if(document.getElementById('wf_open').checked)params.push('wf_open=1');
   fetch('/api/settings',{
@@ -609,6 +634,7 @@ WebServerManager::WebServerManager() : server(80), sdLoggerRef(NULL), ntpConfigu
   settings.offsetCm = DEFAULT_OFFSET;
   settings.slope = DEFAULT_SLOPE;
   settings.samplingIntervalSec = SAMPLING_INTERVAL_MS / 1000;
+  settings.minGoodFrames = MIN_GOOD_FRAMES_DEFAULT;
   strncpy(settings.passHash, DEFAULT_PASS_HASH, sizeof(settings.passHash) - 1);
 
   // Snapshot awal: nilai netral, BUKAN nilai yang terlihat sah. Versi lama
@@ -726,6 +752,8 @@ void WebServerManager::loadSettings() {
   // Opsi 15/30 detik dihapus: nilai lama di NVS dinaikkan ke batas minimum.
   settings.samplingIntervalSec = constrain(settings.samplingIntervalSec,
     (uint32_t)SAMPLING_INTERVAL_MIN_SEC, (uint32_t)SAMPLING_INTERVAL_MAX_SEC);
+  settings.minGoodFrames = constrain(prefs.getUChar("min_good", MIN_GOOD_FRAMES_DEFAULT),
+    (uint8_t)1, (uint8_t)MIN_GOOD_FRAMES_MAX);
 
   String hash = prefs.getString("pass_hash", DEFAULT_PASS_HASH);
   strncpy(settings.passHash, hash.c_str(), sizeof(settings.passHash) - 1);
@@ -754,6 +782,7 @@ void WebServerManager::saveSettings() {
   prefs.putFloat("offset", settings.offsetCm);
   prefs.putFloat("slope", settings.slope);
   prefs.putUInt("samp_sec", settings.samplingIntervalSec);
+  prefs.putUChar("min_good", settings.minGoodFrames);
   prefs.putString("pass_hash", settings.passHash);
   prefs.putBool("prov", settings.isProvisioned);
   prefs.end();
@@ -904,14 +933,26 @@ void WebServerManager::startTestMode(uint32_t durationSec, const char *cmdId) {
   testCmdId[sizeof(testCmdId) - 1] = '\0';
   rtcTestUntil = isSystemTimeValid() ? (uint32_t)time(nullptr) + durationSec : 0;
   testExpired = false;
+  testEndWhy = "";
   testModeActive = true;
   Serial.printf("[TEST MODE] Aktif %lu detik (stream 1 detik, tanpa tulis SD)%s%s\n",
     (unsigned long)durationSec, testCmdId[0] ? " - perintah " : "", testCmdId);
 }
 
-void WebServerManager::stopTestMode() {
+void WebServerManager::setBlindLevel(uint8_t level) {
+  if (level < 1 || level > MIN_GOOD_FRAMES_MAX || level == settings.minGoodFrames) return;
+  settings.minGoodFrames = level;
+  if (prefs.begin("terraflow", false)) {  // Cukup 1 kunci, tidak menulis ulang semua pengaturan
+    prefs.putUChar("min_good", level);
+    prefs.end();
+  }
+  Serial.printf("[SETTINGS] Deteksi blind spot = %u (frame normal minimal per detik)\n", (unsigned)level);
+}
+
+void WebServerManager::stopTestMode(const char *why) {
   if (testModeActive) {
-    Serial.println("[TEST MODE] Dihentikan.");
+    Serial.printf("[TEST MODE] Dihentikan (%s).\n", why);
+    testEndWhy = why;
   }
   testModeActive = false;
   testExpired = false;
@@ -923,6 +964,7 @@ bool WebServerManager::isTestModeActive() {
   if ((long)(millis() - testEndMs) >= 0) {
     testModeActive = false;
     testExpired = true;
+    testEndWhy = "expired";
     rtcTestUntil = 0;
     Serial.println("[TEST MODE] Durasi mode uji habis. Kembali ke mode normal.");
     return false;
@@ -1232,6 +1274,12 @@ void WebServerManager::setupRoutes() {
       doc["sample_time"] = (snap.sampleSeq > 0) ? "jam belum sinkron" : "--";
     }
     doc["spread_cm"] = snap.spreadCm;
+    if (snap.framesSeen > 0) {
+      doc["fr_all"] = snap.framesSeen;
+      doc["fr_blind"] = snap.framesBlind;
+      doc["fr_good"] = snap.framesGood;
+      doc["fr_ovr"] = snap.blindOverridden;
+    }
     doc["wifi_ok"] = wifiOk;
     doc["rssi"] = wifiOk ? WiFi.RSSI() : 0;
     doc["mqtt_ok"] = mqttMgr.isConnected();
@@ -1248,7 +1296,11 @@ void WebServerManager::setupRoutes() {
     doc["sampling_interval_sec"] = this->settings.samplingIntervalSec;
     doc["test_mode"] = this->isTestModeActive();
     doc["test_remaining_sec"] = this->getRemainingTestSec();
-    doc["sensor_power"] = sensor.isPowered();
+    doc["test_end"] = this->getTestEndReason();
+    doc["blind_level"] = this->getBlindLevel();
+    // Status pilihan pengguna, bukan kondisi pin saat ini: di luar mode uji
+    // sensor memang mati di sela pembacaan (ON -> baca -> OFF).
+    doc["sensor_power"] = !this->isSensorHeldOff();
 
     char buf[1024];
     serializeJson(doc, buf);
@@ -1265,7 +1317,7 @@ void WebServerManager::setupRoutes() {
     }
     // Tombol "Selesai, kembali bekerja": mode uji yang masih berjalan ikut
     // diakhiri, karena enterDeepSleep() menolak tidur selama mode uji aktif.
-    this->stopTestMode();
+    this->stopTestMode("sleep");
     this->requestSleep();
     req->send(200, "application/json", "{\"ok\":true,\"msg\":\"Memasuki Mode Deep Sleep...\"}");
   });
@@ -1289,9 +1341,27 @@ void WebServerManager::setupRoutes() {
       this->startTestMode(dur, "");
       this->extendPortalWindow();
     } else {
-      this->stopTestMode();
+      this->stopTestMode("web");
     }
     req->send(200, "application/json", enable ? "{\"ok\":true,\"test_mode\":true,\"msg\":\"Mode uji aktif\"}" : "{\"ok\":true,\"test_mode\":false,\"msg\":\"Mode uji dihentikan\"}");
+  });
+
+  // API Tingkat deteksi blind spot (1 ringan, 2 sedang, 3 berat) = jumlah
+  // frame normal minimal per detik agar frame zona buta diabaikan.
+  server.on("/api/blind-level", HTTP_POST, [this](AsyncWebServerRequest *req) {
+    if (!this->isSessionValid(req)) {
+      req->send(401, "application/json", "{\"ok\":false}");
+      return;
+    }
+    long l = req->hasParam("level", true) ? req->getParam("level", true)->value().toInt() : 0;
+    if (l < 1 || l > MIN_GOOD_FRAMES_MAX) {
+      req->send(400, "application/json", "{\"ok\":false,\"msg\":\"level 1-3\"}");
+      return;
+    }
+    this->setBlindLevel((uint8_t)l);
+    char buf[48];
+    snprintf(buf, sizeof(buf), "{\"ok\":true,\"blind_level\":%u}", (unsigned)this->getBlindLevel());
+    req->send(200, "application/json", buf);
   });
 
   // API Daya Sensor (troubleshooting): state=1 nyala, state=0 mati & ditahan
@@ -1306,11 +1376,11 @@ void WebServerManager::setupRoutes() {
       String v = req->getParam("state", true)->value();
       turnOn = (v == "1" || v == "true" || v == "on");
     }
+    // Hanya flag: daya diubah oleh task sampling (<= 200 ms), bukan dari task
+    // web server, agar UART sensor tidak di-reset di tengah pembacaan.
     this->setSensorHeldOff(!turnOn);
-    if (turnOn) sensor.powerOn();
-    else sensor.powerOff();
     this->extendPortalWindow();
-    req->send(200, "application/json", sensor.isPowered()
+    req->send(200, "application/json", turnOn
       ? "{\"ok\":true,\"sensor_power\":true}" : "{\"ok\":true,\"sensor_power\":false}");
   });
 

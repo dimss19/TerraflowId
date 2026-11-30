@@ -215,13 +215,25 @@ A16Reading SensorA16::readFastSample() {
   uint16_t latestDistMm = 0;
   bool foundValid = false;
   uint8_t latestHex[4] = {0, 0, 0, 0};
+  // Frame jarak normal (di luar zona buta, dalam jangkauan) terakhir di
+  // jendela ini. Satu frame normal di antara frame zona buta dipakai sebagai
+  // acuan: frame zona buta saat permukaan sudah bebas umumnya gema sisa.
+  bool foundGood = false;
+  uint16_t goodDistMm = 0;
+  uint8_t goodHex[4] = {0, 0, 0, 0};
+  uint16_t framesSeen = 0, framesBlind = 0, framesGood = 0;
 
   unsigned long start = millis();
-  // Mode Real-Time mengirimkan frame otomatis setiap ~100-300 ms.
-  // Tunggu maksimal 350 ms untuk mendapatkan frame paling segar dari kabel sensor.
-  while (millis() - start < 350) {
+  bool badSum = false;
+  uint16_t bytesSeen = 0;
+  // Frame terbaru diambil dari byte yang menumpuk sejak panggilan sebelumnya.
+  // Bila belum ada, tunggu s.d. 900 ms (masih di bawah ritme 1 detik): batas
+  // lama 350 ms lebih pendek dari periode frame A16 (~500 ms, lebih lambat
+  // sesaat setelah sensor dinyalakan) sehingga sering berakhir TO palsu.
+  while (millis() - start < 900) {
     while (RS485Serial.available()) {
       uint8_t b = (uint8_t)RS485Serial.read();
+      bytesSeen++;
       if (filled < 4) {
         win[filled++] = b;
       } else {
@@ -238,6 +250,17 @@ A16Reading SensorA16::readFastSample() {
           latestDistMm = ((uint16_t)win[1] << 8) | win[2];
           memcpy(latestHex, win, 4);
           foundValid = true;
+          framesSeen++;
+          if (latestDistMm > 0 && latestDistMm <= A16_MIN_MM) {
+            framesBlind++;
+          } else if (latestDistMm > A16_MIN_MM && latestDistMm <= A16_MAX_MM) {
+            goodDistMm = latestDistMm;
+            memcpy(goodHex, win, 4);
+            foundGood = true;
+            framesGood++;
+          }
+        } else {
+          badSum = true;
         }
       }
     }
@@ -250,10 +273,38 @@ A16Reading SensorA16::readFastSample() {
 
   if (!foundValid) {
     consecutiveFails++;
+    // 0 byte = sensor diam (daya/kabel TX); ada byte tapi checksum salah =
+    // jalur berderau / baudrate. Dibedakan karena perbaikannya lain.
+    if (badSum) reading.errorMsg = "CHECKSUM_GAGAL";
+    Serial.printf("[A16 UJI] Tanpa frame valid: %u byte diterima%s\n",
+      (unsigned)bytesSeen, badSum ? ", checksum salah" : "");
     return reading;
   }
 
   consecutiveFails = 0;
+  reading.framesSeen = framesSeen;
+  reading.framesBlind = framesBlind;
+  reading.framesGood = framesGood;
+  // Syarat Ringan/Sedang/Berat hanya berlaku bila ada frame zona buta yang
+  // bersaing. Tanpa frame zona buta, satu frame normal selalu dipakai - di
+  // jarak jauh A16 sering menyelipkan frame tanpa gema, dan membuang detik
+  // seperti itu memperpendek jangkauan.
+  const bool useGood = foundGood &&
+    (framesBlind == 0 || framesGood >= minGoodFrames);
+  if (useGood && goodDistMm != latestDistMm) {
+    if (framesBlind > 0) {
+      reading.blindOverridden = true;
+      Serial.printf("[A16 UJI] %u/%u frame zona buta, %u normal (min %u) -> pakai %.1f cm\n",
+        (unsigned)framesBlind, (unsigned)framesSeen, (unsigned)framesGood,
+        (unsigned)minGoodFrames, goodDistMm / 10.0f);
+    }
+    latestDistMm = goodDistMm;
+    memcpy(latestHex, goodHex, 4);
+  } else if (framesBlind > 0 && framesGood > 0) {
+    Serial.printf("[A16 UJI] %u/%u frame zona buta, %u normal (min %u) -> tetap blind spot\n",
+      (unsigned)framesBlind, (unsigned)framesSeen, (unsigned)framesGood,
+      (unsigned)minGoodFrames);
+  }
   memcpy(reading.rawHex, latestHex, 4);
   float distCm = latestDistMm / 10.0f;
   reading.rawDistanceCm = distCm;
@@ -336,8 +387,10 @@ A16Reading SensorA16::readFilteredDistance(int sampleCount) {
     }
   }
 
-  // 1. Prioritas Deteksi Blind Spot: Jika dominan frame terdeteksi di zona buta (<= 50 cm)
-  if (framesBlindSpot >= minValid || (framesBlindSpot > 0 && validSamples.empty())) {
+  // 1. Blind spot hanya bila frame zona buta LEBIH BANYAK dari frame valid.
+  // Aturan lama (>= 3 frame dari 9 sudah cukup) membuat sisa pantulan dekat
+  // sesaat setelah penghalang diangkat mengalahkan 6 frame valid.
+  if (framesBlindSpot > 0 && framesBlindSpot > (int)validSamples.size()) {
     A16Reading blindResult;
     blindResult.isValid = false;
     blindResult.isBlindSpot = true;

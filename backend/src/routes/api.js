@@ -8,6 +8,7 @@ const { getDeviceCalibration, calcWaterLevel } = require('../services/calibratio
 const { authenticateToken, requireAdmin } = require('./auth');
 const { checkDeviceAccess, requireDeviceAccess } = require('../middleware/deviceAccess');
 const { addDateRange } = require('../utils/dateRange');
+const { enqueueCommand, emitModeState } = require('../services/deviceCommands');
 
 // ==========================================
 // 1. READINGS & TELEMETRY
@@ -192,15 +193,31 @@ router.post('/calibration/:device_id', authenticateToken, requireAdmin, async (r
       [height, device_id]
     );
 
-    // CATATAN ARSITEKTUR:
-    // Kalibrasi TIDAK dikirim ke perangkat via MQTT.
-    // Perangkat di lapangan murni mengirim data jarak mentah (raw distance),
-    // sedangkan perhitungan muka air dilakukan di server web.
+    // 4. Antrekan perintah `calibrate` ke perangkat agar TMA yang dihitung
+    // perangkat (ditulis ke MicroSD & dikirim saat offline) memakai parameter
+    // yang sama. Server tetap menghitung ulang TMA data live dari jarak mentah.
+    // Perintah dikirim saat perangkat bangun berikutnya (berlaku 7 hari).
+    let command = null;
+    let published = false;
+    try {
+      ({ command, published } = await enqueueCommand(device_id, 'calibrate', {
+        sensor_height_cm: height,
+        offset_cm: offset,
+        slope: slopeFactor
+      }));
+      emitModeState(getSocketIO(), device_id);
+    } catch (e) {
+      console.warn('[API Warning /calibration/:device_id] Gagal mengantrekan perintah calibrate:', e.message);
+    }
 
     res.json({
       success: true,
-      message: 'Parameter konfigurasi sensor berhasil disimpan di server',
-      calibration: insertRes.rows[0]
+      message: command
+        ? 'Kalibrasi disimpan di server dan dikirim ke perangkat saat bangun berikutnya'
+        : 'Kalibrasi disimpan di server (gagal mengantrekan perintah ke perangkat)',
+      calibration: insertRes.rows[0],
+      command,
+      published
     });
   } catch (err) {
     console.error('[API Error /calibration/:device_id]', err.message);

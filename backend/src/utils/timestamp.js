@@ -120,6 +120,22 @@ function alignToMinute(date) {
   return new Date(Math.floor(date.getTime() / 60000) * 60000);
 }
 
+/**
+ * Nilai timestamp mentah dari perangkat sebagai epoch detik (bilangan bulat),
+ * TANPA koreksi apa pun. Dipakai untuk field `upto` pada `ack`: perangkat
+ * membandingkannya dengan timestamp yang ia kirim sendiri, jadi nilainya
+ * harus persis sama dengan yang dikirim (bukan hasil guardFutureRtc).
+ * Nilai tidak valid / negatif -> 0.
+ * @param {number|string|undefined|null} value
+ * @returns {number}
+ */
+function toDeviceEpochSec(value) {
+  if (value === undefined || value === null || value === '') return 0;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.floor(n >= EPOCH_SECONDS_MAX ? n / 1000 : n);
+}
+
 module.exports = {
   WIB_OFFSET_MS,
   EPOCH_SECONDS_MAX,
@@ -129,4 +145,5 @@ module.exports = {
   guardFutureRtc,
   parseTelemetryTimestamp,
   alignToMinute,
+  toDeviceEpochSec,
 };

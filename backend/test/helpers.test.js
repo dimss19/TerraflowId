@@ -152,3 +152,19 @@ test('checkDeviceAccess: ID dengan spasi dinormalisasi jadi tanda hubung', async
   await checkDeviceAccess({ user: { id: 1, role: 'admin' } }, mockRes(), 'AWLR 001', { queryFn });
   assert.deepEqual(captured, ['AWLR 001', 'AWLR-001']);
 });
+
+// ---------------------------------------------------------------------------
+// toDeviceEpochSec (field `upto` pada ack)
+// ---------------------------------------------------------------------------
+const { toDeviceEpochSec } = require('../src/utils/timestamp');
+
+test('toDeviceEpochSec: nilai mentah perangkat tanpa koreksi', () => {
+  assert.equal(toDeviceEpochSec(1764228600), 1764228600);
+  assert.equal(toDeviceEpochSec('1764228600'), 1764228600);
+  assert.equal(toDeviceEpochSec(1764228600123), 1764228600);
+  assert.equal(toDeviceEpochSec(3600), 3600);
+});
+
+test('toDeviceEpochSec: kosong / tidak valid / 0 -> 0', () => {
+  for (const v of [0, -1, null, undefined, '', 'abc', NaN]) assert.equal(toDeviceEpochSec(v), 0);
+});

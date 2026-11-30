@@ -53,7 +53,7 @@ export default function DeviceLivePanel({
   powerLoading,
   feedback
 }) {
-  const { log, latest, prev, frameCount, paused, setPaused, clear, metrics } = stream;
+  const { log, latest, prev, frameCount, paused, setPaused, clear, metrics, blindWarning } = stream;
   const currentHeight = Number(device?.sensor_height_cm) || 600.0;
 
   const rawDist = latest?.raw_distance_cm ?? null;
@@ -218,6 +218,21 @@ export default function DeviceLivePanel({
         </div>
       )}
 
+      {blindWarning && (
+        <div style={{
+          marginTop: '14px', padding: '10px 14px', borderRadius: '8px', fontSize: '0.8rem',
+          display: 'flex', alignItems: 'flex-start', gap: '8px',
+          background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b'
+        }}>
+          <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: '1px' }} />
+          <span>
+            <strong>Blind spot dominan:</strong> {blindWarning.blind} dari {blindWarning.total} detik terakhir
+            terbaca ≤ 50 cm. Periksa benda/serangga/embun di depan sensor atau braket yang terlalu dekat.
+            Bila muka air memang setinggi ini, sensor perlu dinaikkan.
+          </span>
+        </div>
+      )}
+
       {/* Metrik live */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '14px', marginTop: '18px' }}>
         <div style={cardStyle}>
@@ -273,7 +288,8 @@ export default function DeviceLivePanel({
           marginTop: '12px', padding: '10px 14px', borderRadius: '8px', background: metrics.bg,
           border: `1px solid ${metrics.border}`, fontSize: '0.78rem', color: '#334155'
         }}>
-          Median jarak {metrics.sampleCount} frame valid: <strong className="mono-text">{metrics.median.toFixed(1)} cm</strong>
+          Jarak saat ini: <strong className="mono-text">{fmt1(rawDist)} cm</strong>
+          {' '}&bull; Selisih max-min {metrics.sampleCount} frame: <strong className="mono-text">{metrics.spread.toFixed(1)} cm</strong>
           {' '}&bull; {metrics.advice}
         </div>
       )}

@@ -8,6 +8,8 @@ import { apiFetch } from './api';
 import { toIsoTimestamp } from './device';
 
 const MAX_LOG = 120; // 2 menit pada 1 Hz
+const BLIND_WINDOW = 30;     // 30 detik terakhir
+const BLIND_MIN_FRAMES = 10; // jangan memperingatkan dari segelintir frame
 
 const sameDevice = (a, b) =>
   !!a && !!b && (a === b || String(a).replace(/\s+/g, '-') === String(b).replace(/\s+/g, '-'));
@@ -136,5 +138,13 @@ export default function useTestStream(deviceId, authToken, active) {
     return { sampleCount: vals.length, spread, median, stabilityScore, ...tone };
   }, [log]);
 
-  return { log, latest, prev, frameCount, paused, setPaused, clear, metrics, lastTestFrameAt };
+  // Porsi blind spot dari 30 frame terakhir; peringatan bila dominan (>= 50%).
+  const blindWarning = useMemo(() => {
+    const recent = log.slice(0, BLIND_WINDOW);
+    if (recent.length < BLIND_MIN_FRAMES) return null;
+    const blind = recent.filter((r) => r.sensor_error === 'BLIND_SPOT' || isBlindSpot(r.raw_distance_cm)).length;
+    return blind * 2 >= recent.length ? { blind, total: recent.length } : null;
+  }, [log]);
+
+  return { log, latest, prev, frameCount, paused, setPaused, clear, metrics, blindWarning, lastTestFrameAt };
 }

@@ -17,7 +17,7 @@ constexpr unsigned long A16_FRAME_TIMEOUT_MS = 1500;
 constexpr unsigned long A16_BURST_BUDGET_MS = 6000;
 }
 
-SensorA16::SensorA16() : consecutiveFails(0), lastValidDistance(0.0f), uartActive(false), powerState(false) {}
+SensorA16::SensorA16() : consecutiveFails(0), uartActive(false), powerState(false) {}
 
 void SensorA16::flushRx() {
   while (RS485Serial.available()) {
@@ -94,10 +94,12 @@ void SensorA16::powerCycle() {
   reinitBus();
 }
 
-bool SensorA16::readFrame(uint16_t &distMm, unsigned long timeoutMs, uint8_t *outHex) {
+bool SensorA16::readFrame(uint16_t &distMm, unsigned long timeoutMs, uint8_t *outHex,
+                          bool *sawBadChecksum) {
   // Sliding window 4 byte: tahan terhadap mulai membaca di tengah frame
   uint8_t win[4] = {0, 0, 0, 0};
   int filled = 0;
+  bool badSum = false;
   unsigned long start = millis();
 
   while (millis() - start < timeoutMs) {
@@ -112,18 +114,33 @@ bool SensorA16::readFrame(uint16_t &distMm, unsigned long timeoutMs, uint8_t *ou
         win[3] = b;
       }
 
-      if (filled == 4 && win[0] == 0xFF &&
-          (uint8_t)(win[0] + win[1] + win[2]) == win[3]) {
-        distMm = ((uint16_t)win[1] << 8) | win[2];
-        if (outHex) {
-          memcpy(outHex, win, 4);
+      if (filled == 4 && win[0] == 0xFF) {
+        if ((uint8_t)(win[0] + win[1] + win[2]) == win[3]) {
+          distMm = ((uint16_t)win[1] << 8) | win[2];
+          if (outHex) {
+            memcpy(outHex, win, 4);
+          }
+          return true;
         }
-        return true;
+        // Header 0xFF ada tetapi checksum salah. Pada aliran sehat ini juga
+        // bisa terjadi (byte 0xFF di tengah frame), jadi hanya bermakna bila
+        // sampai timeout tidak satu pun frame valid ditemukan.
+        badSum = true;
       }
     }
     delay(2);
   }
+  if (sawBadChecksum) *sawBadChecksum = badSum;
   return false;
+}
+
+const char *a16ErrorCode(const String &errorMsg) {
+  if (errorMsg.length() == 0) return "0";
+  if (errorMsg == "NO_ECHO") return "NE";
+  if (errorMsg == "TIDAK_ADA_FRAME_VALID") return "TO";
+  if (errorMsg == "CHECKSUM_GAGAL") return "CK";
+  if (errorMsg.startsWith("BLIND_SPOT") || errorMsg.startsWith("OUT_OF_MAX_RANGE")) return "OR";
+  return "ER";  // SENSOR_POWER_OFF dan penyebab lain
 }
 
 A16Reading SensorA16::readSingleRaw() {
@@ -145,8 +162,11 @@ A16Reading SensorA16::readSingleRaw() {
   }
 
   uint16_t distMm = 0;
-  if (!readFrame(distMm, A16_FRAME_TIMEOUT_MS, reading.rawHex)) {
-    reading.errorMsg = "TIDAK_ADA_FRAME_VALID";
+  bool badSum = false;
+  if (!readFrame(distMm, A16_FRAME_TIMEOUT_MS, reading.rawHex, &badSum)) {
+    // Ada byte masuk berheader 0xFF tapi checksum selalu salah -> derau
+    // jalur / baudrate, bukan sensor diam. Dibedakan karena perbaikannya lain.
+    reading.errorMsg = badSum ? "CHECKSUM_GAGAL" : "TIDAK_ADA_FRAME_VALID";
     return reading;
   }
 
@@ -250,7 +270,6 @@ A16Reading SensorA16::readFastSample() {
     reading.isValid = true;
     reading.filteredDistanceCm = distCm;
     reading.validSamples = 1;
-    lastValidDistance = distCm;
     reading.errorMsg = "";
 
     // Simpan ke riwayat geser 10 sampel untuk hitung jitter / fluktuasi sudut
@@ -299,8 +318,10 @@ A16Reading SensorA16::readFilteredDistance(int sampleCount) {
   while ((int)validSamples.size() < sampleCount &&
          millis() - burstStart < A16_BURST_BUDGET_MS) {
     lastAttempt = readSingleRaw();
-    if (lastAttempt.errorMsg == "TIDAK_ADA_FRAME_VALID") {
-      // Tidak ada frame sama sekali dalam 1.5 detik -> sensor diam / wiring putus
+    if (lastAttempt.errorMsg == "TIDAK_ADA_FRAME_VALID" ||
+        lastAttempt.errorMsg == "CHECKSUM_GAGAL") {
+      // Tidak ada frame valid sama sekali dalam 1.5 detik -> sensor diam,
+      // wiring putus, atau jalur data berderau
       break;
     }
     framesTotal++;
@@ -349,7 +370,6 @@ A16Reading SensorA16::readFilteredDistance(int sampleCount) {
     result.spreadCm = spreadCm;
     result.errorMsg = "";
 
-    lastValidDistance = result.filteredDistanceCm;
     consecutiveFails = 0;
 
     Serial.printf("[A16 WAVE-FILTER] Median: %.1f cm | Valid %d/%d frame (no-echo %d, blind-spot %d, luar rentang %d) | Sebaran %.1f cm\n",
@@ -359,6 +379,17 @@ A16Reading SensorA16::readFilteredDistance(int sampleCount) {
 
   // Burst gagal
   consecutiveFails++;
+  // Mekanisme "hold" (mengulang jarak valid terakhir) DIHAPUS: nilai itu
+  // bukan pengukuran, dan format TF1 kini punya kolom error tersendiri
+  // sehingga kegagalan tercatat apa adanya ("- - NE"), tidak disamarkan.
+  // Penyebab dominan burst dipakai, bukan sekadar frame terakhir (yang bisa
+  // saja frame valid sehingga errorMsg-nya kosong).
+  if (framesNoEcho > 0 || framesOutOfRange > 0) {
+    lastAttempt.errorMsg = (framesNoEcho >= framesOutOfRange) ? "NO_ECHO" : "OUT_OF_MAX_RANGE";
+  } else if (framesTotal > 0) {
+    lastAttempt.errorMsg = "SAMPEL_VALID_KURANG";  // Anggaran waktu burst habis
+  }
+
   Serial.printf("[A16 GAGAL] Valid %d/%d frame (min %d, no-echo %d, blind-spot %d, luar rentang %d). Gagal berturut-turut: %d (%s)\n",
     (int)validSamples.size(), framesTotal, minValid, framesNoEcho, framesBlindSpot, framesOutOfRange,
     consecutiveFails, lastAttempt.errorMsg.c_str());
@@ -368,22 +399,6 @@ A16Reading SensorA16::readFilteredDistance(int sampleCount) {
     Serial.println("  1. Terminal [8]   -> Kabel Putih (TX Sensor)");
     Serial.println("  2. Terminal [GND] -> Kabel Kuning & Kabel Hitam (GND & Mode Real-Time)");
     Serial.println("  3. Drain IRF4905  -> Kabel Merah (VCC Sensor, disakelar GPIO 9)");
-  }
-
-  // Jika sebelumnya ada jarak valid dan sensor hanya drop sesaat (<10 menit):
-  // Pertahankan nilai valid terakhir (Hold) agar data 1 menit tidak bolong/hilang!
-  if (lastValidDistance > 0.0f && consecutiveFails <= 10) {
-    Serial.printf("[A16 HOLD] Mempertahankan jarak valid terakhir (%.1f cm) agar kontinuitas 1 menit terjaga.\n",
-      lastValidDistance);
-    A16Reading holdResult;
-    holdResult.isValid = true;
-    holdResult.rawDistanceCm = lastValidDistance;
-    holdResult.filteredDistanceCm = lastValidDistance;
-    holdResult.temperatureC = readDieTemperatureC();
-    holdResult.timestamp = millis() / 1000;
-    holdResult.validSamples = 0; // 0 menandakan nilai hold / kontinuitas
-    holdResult.errorMsg = "HELD_LAST_VALID";
-    return holdResult;
   }
 
   // Return objek gagal jika memang benar-benar disconnected lama / tidak ada acuan

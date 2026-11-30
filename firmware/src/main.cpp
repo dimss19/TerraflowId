@@ -18,218 +18,300 @@ MqttManager mqttMgr;
 // Runtime state di RTC Slow Memory (persisten melewati siklus Deep Sleep)
 RTC_DATA_ATTR static int persistentReadingCount = 0;
 
+// ------------------------------------------------------------
+//  Cache koneksi WiFi terakhir yang sukses (koneksi cepat)
+// ------------------------------------------------------------
+//  Dengan BSSID + kanal + IP statis dari DHCP sebelumnya, asosiasi melewati
+//  scan kanal dan DHCP (umumnya < 1 dtk vs 2-5 dtk). Dikunci ke hash
+//  SSID+password agar perubahan WiFi lewat portal otomatis membatalkannya.
+#define WIFI_CACHE_MAGIC 0x57494649UL  // "WIFI"
+struct WifiCache {
+  uint32_t magic;
+  uint32_t credHash;
+  uint8_t bssid[6];
+  int32_t channel;
+  uint32_t ip, gateway, subnet, dns;
+};
+RTC_DATA_ATTR static WifiCache rtcWifi = {};
+
+// ------------------------------------------------------------
+//  Status diagnostik terakhir yang terkirim (aturan kirim §2)
+// ------------------------------------------------------------
+#define DIAG_STATE_MAGIC 0x44494147UL  // "DIAG"
+RTC_DATA_ATTR static uint32_t rtcDiagMagic = 0;
+RTC_DATA_ATTR static uint32_t rtcDiagElapsedSec = 0;  // Perkiraan detik sejak kirim terakhir
+RTC_DATA_ATTR static char rtcDiagSdStatus[12] = "";
+RTC_DATA_ATTR static char rtcDiagSensorErr[3] = "";
+// Troubleshooting: alasan gagal jaringan & lama menyala (lihat WakeStats)
+RTC_DATA_ATTR static WakeStats rtcWake = {};
+
 BootStats bootStats;
 int readingCount = 0;
 unsigned long lastHourlyDiagMs = 0;
 unsigned long lastHealthPollMs = 0;
 
 void enterDeepSleep();
-void executeScheduledSamplingCycle();
 
 // ==========================================
-// FREERTOS TASK 1: SAMPLING (CORE 1)
+// HELPER BERSAMA (siklus tidur & mode portal)
+// ==========================================
+static uint32_t wifiCredHash(const DeviceSettings &s) {
+  uint32_t h = 5381;
+  for (const char *p = s.wifiSsid; *p; p++) h = h * 33 + (uint8_t)*p;
+  h = h * 33;
+  for (const char *p = s.wifiPass; *p; p++) h = h * 33 + (uint8_t)*p;
+  return h;
+}
+
+static void saveWifiCache() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  const uint8_t *bssid = WiFi.BSSID();
+  if (!bssid) return;
+  rtcWifi.credHash = wifiCredHash(webServerMgr.getSettings());
+  memcpy(rtcWifi.bssid, bssid, 6);
+  rtcWifi.channel = WiFi.channel();
+  rtcWifi.ip = (uint32_t)WiFi.localIP();
+  rtcWifi.gateway = (uint32_t)WiFi.gatewayIP();
+  rtcWifi.subnet = (uint32_t)WiFi.subnetMask();
+  rtcWifi.dns = (uint32_t)WiFi.dnsIP(0);
+  rtcWifi.magic = WIFI_CACHE_MAGIC;
+}
+
+static bool waitWifi(unsigned long startMs, unsigned long limitMs) {
+  while (WiFi.status() != WL_CONNECTED && millis() - startMs < limitMs) {
+    delay(50);
+    feedWatchdog();
+  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+// Koneksi cepat dari cache RTC (maks WIFI_FAST_TIMEOUT_MS), fallback ke
+// koneksi normal DHCP + scan. Total maks WIFI_TOTAL_TIMEOUT_MS.
+static bool connectWifi(const DeviceSettings &s) {
+  WiFi.persistent(false);  // Jangan tulis konfigurasi WiFi ke flash setiap bangun
+  WiFi.mode(WIFI_STA);
+  const unsigned long start = millis();
+  bool up = false;
+
+  if (rtcWifi.magic == WIFI_CACHE_MAGIC && rtcWifi.credHash == wifiCredHash(s)) {
+    Serial.printf("[WiFi] Koneksi cepat ke %s (kanal %ld, IP %s)...\n", s.wifiSsid,
+      (long)rtcWifi.channel, IPAddress(rtcWifi.ip).toString().c_str());
+    WiFi.config(IPAddress(rtcWifi.ip), IPAddress(rtcWifi.gateway), IPAddress(rtcWifi.subnet),
+                IPAddress(rtcWifi.dns));
+    WiFi.begin(s.wifiSsid, s.wifiPass, rtcWifi.channel, rtcWifi.bssid);
+    up = waitWifi(start, WIFI_FAST_TIMEOUT_MS);
+    if (!up) {
+      Serial.println("[WiFi] Koneksi cepat gagal - cache dihapus, kembali ke DHCP.");
+      rtcWifi.magic = 0;
+      WiFi.disconnect();
+      // IP 0.0.0.0 = aktifkan kembali klien DHCP
+      WiFi.config(IPAddress((uint32_t)0), IPAddress((uint32_t)0), IPAddress((uint32_t)0));
+    }
+  }
+
+  if (!up) {
+    Serial.printf("[WiFi] Menghubungkan ke %s...\n", s.wifiSsid);
+    WiFi.begin(s.wifiSsid, s.wifiPass);
+    up = waitWifi(start, WIFI_TOTAL_TIMEOUT_MS);
+  }
+
+  if (up) {
+    saveWifiCache();
+    Serial.printf("[WiFi] Terhubung dalam %lu ms. IP: %s\n", millis() - start,
+      WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("[WiFi] Timeout koneksi. Data tetap tersimpan di MicroSD.");
+  }
+  return up;
+}
+
+// Bangun record TF1 dari satu pembacaan. alignMinute = mode normal (ts
+// dibulatkan ke menit); mode uji memakai detik apa adanya.
+static LogRecord makeRecord(const A16Reading &reading, bool alignMinute) {
+  LogRecord rec;
+  memset(&rec, 0, sizeof(rec));
+  if (isSystemTimeValid()) {
+    uint32_t now = (uint32_t)time(nullptr);
+    rec.timestamp = alignMinute ? (now / 60) * 60 : now;
+  }
+
+  if (reading.isValid || reading.isBlindSpot) {
+    // Zona buta: jarak dipatok 50 cm agar TMA tetap terhitung (sinyal banjir),
+    // tetapi ditandai "OR" supaya tidak dianggap pengukuran normal.
+    float distCm = reading.isBlindSpot ? 50.0f
+                   : (reading.filteredDistanceCm > 0.0f ? reading.filteredDistanceCm : reading.rawDistanceCm);
+    CalibrationData c = mqttMgr.getCalibration();
+    float levelCm = c.sensorHeightCm - (distCm * c.slope + c.offsetCm);
+    rec.rawMm = (int32_t)lroundf(reading.rawDistanceCm * 10.0f);
+    rec.levelMm = (int32_t)lroundf(levelCm * 10.0f);
+    strcpy(rec.err, reading.isBlindSpot ? "OR" : "0");
+  } else {
+    rec.rawMm = TF1_NO_VALUE;
+    rec.levelMm = TF1_NO_VALUE;
+    const char *code = a16ErrorCode(reading.errorMsg);
+    strcpy(rec.err, strcmp(code, "0") == 0 ? "ER" : code);
+  }
+  return rec;
+}
+
+static void updateWebSnapshot(const LogRecord &rec, const char *source, float spreadCm) {
+  static uint32_t seq = 0;
+  TelemetrySnapshot snap;
+  memset(&snap, 0, sizeof(snap));
+  snap.hasValue = (rec.rawMm != TF1_NO_VALUE);
+  snap.rawDistanceCm = snap.hasValue ? rec.rawMm / 10.0f : 0.0f;
+  snap.waterLevelCm = (rec.levelMm != TF1_NO_VALUE) ? rec.levelMm / 10.0f : 0.0f;
+  strncpy(snap.err, rec.err, sizeof(snap.err) - 1);
+  strncpy(snap.source, source, sizeof(snap.source) - 1);
+  snap.sampleEpoch = rec.timestamp;
+  snap.sampleSeq = ++seq;
+  snap.spreadCm = spreadCm;
+  webServerMgr.updateTelemetry(snap);
+}
+
+static void printRecord(const char *tag, const LogRecord &rec) {
+  if (rec.rawMm != TF1_NO_VALUE) {
+    Serial.printf("[%s] ts=%lu jarak=%ld mm TMA=%ld mm err=%s\n", tag, (unsigned long)rec.timestamp,
+      (long)rec.rawMm, (long)rec.levelMm, rec.err);
+  } else {
+    Serial.printf("[%s] ts=%lu sensor gagal (err=%s)\n", tag, (unsigned long)rec.timestamp, rec.err);
+  }
+}
+
+static void writeRecordToSd(const LogRecord &rec) {
+  DeviceSettings &s = webServerMgr.getSettings();
+  const int32_t hMm = (int32_t)lroundf(s.sensorHeightCm * 10.0f);
+  // Nilai kembalian WAJIB diperiksa: sampel yang gagal ditulis harus terlihat.
+  if (!sdLogger.appendRecord(rec, webServerMgr.getEffectiveDeviceId().c_str(), hMm)) {
+    Serial.printf("[SD GAGAL] Record ts=%lu TIDAK tersimpan (status: %s, total gagal: %lu)\n",
+      (unsigned long)rec.timestamp, sdLogger.getSdStatus(), (unsigned long)sdLogger.getWriteFailCount());
+  }
+}
+
+static void noteNetFail(int rc) {
+  // rc 0 saat tidak tersambung = connect belum sempat dicoba / timeout tunggu
+  rtcWake.netLastRc = (int16_t)(rc != 0 ? rc : -4);
+  if (rtcWake.netFailWakes < 0xFFFF) rtcWake.netFailWakes++;
+}
+
+// Diagnostik: wajib saat boot bukan wake deep sleep (force), saat sd_status /
+// sensor_error berubah, saat jaringan pulih setelah gagal, atau bila
+// >= DIAG_MAX_AGE_SEC sejak kirim terakhir.
+static void maybePublishDiagnostics(bool force, const char *sensorErr) {
+  const char *sd = sdLogger.getSdStatus();
+  const char *err = sensorErr ? sensorErr : "0";
+  bool due = force || rtcDiagMagic != DIAG_STATE_MAGIC ||
+             strcmp(rtcDiagSdStatus, sd) != 0 || strcmp(rtcDiagSensorErr, err) != 0 ||
+             rtcWake.netFailWakes > 0 || rtcDiagElapsedSec >= DIAG_MAX_AGE_SEC;
+  if (!due) return;
+  if (mqttMgr.publishDiagnostics(bootStats, sdLogger.getPendingEstimate(), err, rtcWake)) {
+    rtcWake.netFailWakes = 0;
+    rtcWake.netLastRc = 0;
+    rtcWake.awakeMaxMs = rtcWake.awakeMs;
+    strncpy(rtcDiagSdStatus, sd, sizeof(rtcDiagSdStatus) - 1);
+    rtcDiagSdStatus[sizeof(rtcDiagSdStatus) - 1] = '\0';
+    strncpy(rtcDiagSensorErr, err, sizeof(rtcDiagSensorErr) - 1);
+    rtcDiagSensorErr[sizeof(rtcDiagSensorErr) - 1] = '\0';
+    rtcDiagElapsedSec = 0;
+    rtcDiagMagic = DIAG_STATE_MAGIC;
+  }
+}
+
+// Perintah `restart` dari server: ack sudah dipublish di handler perintah,
+// beri waktu agar benar-benar terkirim, simpan kursor, baru restart.
+static void doRemoteRestart() {
+  Serial.println("[CMD] Restart atas perintah server...");
+  mqttMgr.loopFor(300);
+  sdLogger.persistSyncState();
+  sensor.powerOff();
+  Serial.flush();
+  delay(100);
+  ESP.restart();
+}
+
+// Mode uji inline dari siklus bangun (tanpa ESP.restart, tanpa web server):
+// sensor tetap ON, baca tiap 1 dtk, publish `data` source test, TANPA tulis
+// SD dan TANPA tunggu ack, sambil memproses `cmd`.
+static void runInlineTestMode() {
+  Serial.printf("[TEST MODE] Mulai stream 1 detik (%d dtk) dari perintah server.\n",
+    webServerMgr.getRemainingTestSec());
+  sensor.powerOn();
+  unsigned long nextMs = millis();
+  while (webServerMgr.isTestModeActive() && !mqttMgr.isRestartRequested()) {
+    mqttMgr.loop();
+    feedWatchdog();
+    if ((long)(millis() - nextMs) >= 0) {
+      nextMs += 1000;
+      LogRecord rec = makeRecord(sensor.readFastSample(), false);
+      mqttMgr.publishData(rec, true);
+      printRecord("UJI", rec);
+    }
+    delay(10);
+  }
+  sensor.powerOff();
+  // Berakhir karena waktu habis -> laporkan kembali ke mode normal. Bila
+  // dihentikan `set_mode normal`, ack sudah dikirim oleh handler perintah.
+  if (webServerMgr.consumeTestExpired()) {
+    mqttMgr.publishCmdAck(webServerMgr.getTestCmdId(), "applied");
+  }
+  mqttMgr.loopFor(POST_ACK_LOOP_MS);
+  Serial.println("[TEST MODE] Selesai.");
+}
+
+// ==========================================
+// FREERTOS TASK 1: SAMPLING (CORE 1) - MODE PORTAL
 // ==========================================
 void samplingTask(void *pvParameters) {
   TickType_t lastWakeTime = xTaskGetTickCount();
 
   while (true) {
-    bool inTestMode = webServerMgr.isTestModeActive();
+    const bool inTestMode = webServerMgr.isTestModeActive();
+    const uint32_t intervalSec = webServerMgr.getSettings().samplingIntervalSec;
     readingCount++;
-    uint32_t intervalSec = inTestMode ? 1 : webServerMgr.getSettings().samplingIntervalSec;
-    if (!inTestMode && intervalSec < 15) intervalSec = 15;
-    TickType_t cycleInterval = pdMS_TO_TICKS(intervalSec * 1000);
 
-    // 1. Akuisisi Data Sensor A16 (Fast Sample < 50ms saat mode test persis sensor_test.cpp)
-    CalibrationData calib = mqttMgr.getCalibration();
+    // Sensor dinyalakan kembali kecuali sengaja dimatikan manual (tombol
+    // web lokal / dashboard / serial) untuk troubleshooting.
+    if (!sensor.isPowered() && !webServerMgr.isSensorHeldOff()) sensor.powerOn();
+
     A16Reading reading;
-
     if (inTestMode) {
       reading = sensor.readFastSample();
     } else {
-      Serial.printf("\n[SIKLUS #%d] Memulai sampling sensor AWLR (Interval: %lu dtk)...\n",
+      Serial.printf("\n[SIKLUS #%d] Sampling sensor (interval %lu dtk)...\n",
         readingCount, (unsigned long)intervalSec);
       reading = sensor.readFilteredDistance(9);
     }
+    LogRecord rec = makeRecord(reading, !inTestMode);
 
-    const char *dataSource = inTestMode ? "test" : "none";
-    float effectiveDist = 0.0f;
-    float waterLevel = 0.0f;
-
-    if (!sensor.isPowered()) {
-      dataSource = "power_off";
-      effectiveDist = 0.0f;
-      waterLevel = 0.0f;
-      if (!inTestMode) {
-        Serial.println("[SENSOR] Sakelar daya sensor dimatikan secara manual.");
-      }
-    } else if (reading.isValid) {
-      dataSource = inTestMode ? "test" : ((reading.validSamples > 0) ? "live" : "hold");
-      effectiveDist = (reading.filteredDistanceCm > 0.0f) ? reading.filteredDistanceCm : reading.rawDistanceCm;
-      waterLevel = calib.sensorHeightCm - (effectiveDist * calib.slope + calib.offsetCm);
-    } else if (reading.isBlindSpot) {
-      dataSource = "blind_spot";
-      effectiveDist = 50.0f;
-      waterLevel = calib.sensorHeightCm - (effectiveDist * calib.slope + calib.offsetCm);
-      if (!inTestMode) {
-        Serial.println("[PERINGATAN AWLR] Blind Spot terdeteksi! Muka air berada <= 50 cm dari sensor (Potensi banjir ekstrem / luapan air)!");
-        if (mqttMgr.isConnected()) {
-          mqttMgr.publishAlert("BLIND_SPOT", "CRITICAL", "Muka air terdeteksi masuk ke zona buta (<= 50 cm). Sensor hampir terendam!");
-        }
-      }
-    } else {
-      dataSource = "error";
-      effectiveDist = reading.rawDistanceCm;
-      waterLevel = 0.0f;
-      if (!inTestMode) {
-        Serial.printf("[SENSOR PERINGATAN] Sensor A16 tidak terbaca: %s. Mencatat status menit ini agar kontinuitas data 1 menit tidak putus.\n",
-          reading.errorMsg.c_str());
-      }
-    }
-
-    // Tampilan Serial Monitor Persis seperti sensor_test.cpp saat Mode Uji Aktif
     if (inTestMode) {
-      uint16_t distMm = (uint16_t)(reading.rawDistanceCm * 10.0f);
-      if (reading.isValid) {
-        Serial.printf("[OK VALID #%d] Raw: [%02X %02X %02X %02X] -> JARAK: %5u mm (%6.1f cm) | %5.2f meter | TMA: %6.1f cm\n",
-          readingCount,
-          reading.rawHex[0], reading.rawHex[1], reading.rawHex[2], reading.rawHex[3],
-          distMm, reading.rawDistanceCm, reading.rawDistanceCm / 100.0f, waterLevel);
-      } else if (reading.isBlindSpot) {
-        Serial.printf("[BLIND SPOT TERDETEKSI! #%d] Raw: [%02X %02X %02X %02X] -> Jarak: %u mm (%.1f cm) (Objek/Air <= 50 cm di Zona Buta!)\n",
-          readingCount,
-          reading.rawHex[0], reading.rawHex[1], reading.rawHex[2], reading.rawHex[3],
-          distMm, reading.rawDistanceCm);
-      } else if (reading.errorMsg == "NO_ECHO") {
-        Serial.printf("[FRAME VALID | NO ECHO #%d] Raw: [%02X %02X %02X %02X] -> Jarak: 0 mm (Target terlalu jauh/miring)\n",
-          readingCount,
-          reading.rawHex[0], reading.rawHex[1], reading.rawHex[2], reading.rawHex[3]);
-      } else {
-        Serial.printf("[A16 TIMEOUT #%d] Tidak ada frame valid dari sensor pada GPIO 8! (Memeriksa wiring sensor...)\n",
-          readingCount);
-      }
-    }
-
-    LogRecord record;
-    memset(&record, 0, sizeof(record));
-
-    time_t now = time(nullptr);
-    struct tm timeinfo;
-    if (inTestMode) {
-      // Mode Test: detil detik real-time, JANGAN dibulatkan ke :00
-      if (now > 1700000000 && localtime_r(&now, &timeinfo)) {
-        strftime(record.date, sizeof(record.date), "%Y-%m-%d", &timeinfo);
-        strftime(record.time, sizeof(record.time), "%H:%M:%S", &timeinfo);
-        record.minute = (uint8_t)timeinfo.tm_min;
-        record.timestamp = (uint32_t)now;
-      } else {
-        uint32_t upSec = millis() / 1000;
-        uint32_t upMin = (upSec / 60) % 60;
-        uint32_t upHour = (upSec / 3600) % 24;
-        uint32_t upSecRem = upSec % 60;
-        snprintf(record.date, sizeof(record.date), "1970-01-01");
-        snprintf(record.time, sizeof(record.time), "%02u:%02u:%02u", upHour, upMin, upSecRem);
-        record.minute = (uint8_t)upMin;
-        record.timestamp = upSec;
-      }
+      // Mode uji: tanpa tulis SD, tanpa tunggu ack
+      mqttMgr.publishData(rec, true);
+      printRecord("UJI", rec);
     } else {
-      if (now > 1700000000 && localtime_r(&now, &timeinfo)) {
-        // Bulatkan timestamp ke batas menit (:00) agar tidak terjadi duplikasi dalam 1 menit
-        time_t minAligned = (now / 60) * 60;
-        struct tm alignedTm;
-        localtime_r(&minAligned, &alignedTm);
-        strftime(record.date, sizeof(record.date), "%Y-%m-%d", &alignedTm);
-        strftime(record.time, sizeof(record.time), "%H:%M:00", &alignedTm);
-        record.minute = (uint8_t)alignedTm.tm_min;
-        record.timestamp = (uint32_t)minAligned;
-      } else {
-        uint32_t upSec = millis() / 1000;
-        uint32_t upAligned = (upSec / 60) * 60;
-        uint32_t upMin = (upAligned / 60) % 60;
-        uint32_t upHour = (upAligned / 3600) % 24;
-        uint32_t upDay = 1 + (upAligned / 86400);
-        snprintf(record.date, sizeof(record.date), "1970-01-%02u", upDay > 31 ? 31 : upDay);
-        snprintf(record.time, sizeof(record.time), "%02u:%02u:00", upHour, upMin);
-        record.minute = (uint8_t)upMin;
-        record.timestamp = upAligned;
+      if (reading.isBlindSpot) {
+        Serial.println("[PERINGATAN AWLR] Blind Spot! Muka air <= 50 cm dari sensor (potensi luapan).");
+        mqttMgr.publishAlert("BLIND_SPOT", "CRITICAL", "Muka air terdeteksi masuk ke zona buta (<= 50 cm). Sensor hampir terendam!");
       }
+      writeRecordToSd(rec);
+      // Di mode portal ack server tidak ditunggu; record ini ikut terkirim
+      // sebagai backlog pada siklus bangun berikutnya (server idempoten).
+      mqttMgr.publishData(rec, false);
+      printRecord("SIKLUS", rec);
     }
+    updateWebSnapshot(rec, inTestMode ? "test" : "live", reading.spreadCm);
 
-    record.rawDistanceCm = reading.rawDistanceCm;
-    record.filteredDistanceCm = effectiveDist;
-    record.waterLevelCm = waterLevel;
-    record.temperatureC = reading.temperatureC;
-    record.isSent = false;
-
-    // Penyebab spesifik kegagalan sensor (NO_ECHO / TIMEOUT / checksum) agar
-    // ikut terkirim ke server - sebelumnya hanya dicetak ke Serial.
-    const char *sensorErr = (!reading.isValid && reading.errorMsg.length() > 0)
-                              ? reading.errorMsg.c_str() : nullptr;
-
-    // 2. Simpan ke Kartu MicroSD (Hanya saat mode normal untuk performa instan mode uji)
-    if (!inTestMode) {
-      String filename = webServerMgr.getCurrentLogFilename();
-      // Nilai kembalian WAJIB diperiksa: sebelumnya diabaikan, sehingga sampel
-      // yang gagal ditulis hilang tanpa log, tanpa counter, dan tanpa alert.
-      if (!sdLogger.appendRecord(filename, record)) {
-        Serial.printf("[SD GAGAL] Sampel %s TIDAK tersimpan ke %s (status: %s, total gagal: %lu)\n",
-          record.time, filename.c_str(), sdLogger.getSdStatus(),
-          (unsigned long)sdLogger.getWriteFailCount());
-      }
-    }
-
-    // 3. Publikasikan Telemetri via MQTT
-    if (mqttMgr.isConnected()) {
-      bool ok = mqttMgr.publishReading(record, readingCount, dataSource, sensorErr);
-      if (ok && !inTestMode) {
-        record.isSent = true;
-        String filename = webServerMgr.getCurrentLogFilename();
-        sdLogger.markRecordSent(filename, record.timestamp);
-        Serial.printf("[TELEMETRI TERKIRIM] Level: %.1f cm | Jarak: %.1f cm | Suhu: %.1f°C | Sumber: %s | Jam: %s\n",
-          waterLevel, reading.rawDistanceCm, reading.temperatureC, dataSource, record.time);
-      }
-
-      if (!inTestMode && sdLogger.getPendingCount() > 0) {
-        mqttMgr.triggerBulkSync(sdLogger);
-      }
-    } else if (!inTestMode) {
-      String filename = webServerMgr.getCurrentLogFilename();
-      Serial.printf("[OFFLINE] MQTT tidak terhubung. Disimpan ke SD Card %s (%d antrean pending)\n",
-        filename.c_str(), sdLogger.getPendingCount());
-    }
-
-    // 4. Perbarui Snapshot Telemetri Web Lokal
-    TelemetrySnapshot snap;
-    snap.waterLevelCm = waterLevel;
-    snap.rawDistanceCm = reading.rawDistanceCm;
-    snap.filteredDistanceCm = effectiveDist;
-    snap.temperatureC = reading.temperatureC;
-    snap.signalRssi = WiFi.RSSI();
-    snap.sdCardOk = sdLogger.isReady();
-    snap.pendingLogs = sdLogger.getPendingCount();
-    snap.readingCount = readingCount;
-    snap.wifiConnected = (WiFi.status() == WL_CONNECTED);
-    snap.mqttConnected = mqttMgr.isConnected();
-    snap.spreadCm = reading.spreadCm;
-    snap.validSamples = reading.validSamples;
-    strncpy(snap.dataSource, dataSource, sizeof(snap.dataSource) - 1);
-    snprintf(snap.lastSampleTime, sizeof(snap.lastSampleTime), "%lu s", (unsigned long)(millis() / 1000));
-    webServerMgr.updateTelemetry(snap);
-
-    // 5. Jeda siklus berikutnya: Mode test jeda 1 detik, mode normal tunggu batas menit
     if (inTestMode) {
       vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(1000));
     } else {
-      time_t curNow = time(nullptr);
-      struct tm curTm;
+      // Tunggu batas interval berikutnya; dipotong 200 ms agar mode uji
+      // yang diaktifkan di tengah jeda langsung berjalan.
       int secUntilNext = intervalSec;
-      if (curNow > 1700000000 && localtime_r(&curNow, &curTm)) {
+      if (isSystemTimeValid()) {
+        time_t curNow = time(nullptr);
         time_t nextAligned = ((curNow / intervalSec) + 1) * intervalSec;
         secUntilNext = (int)(nextAligned - curNow);
         if (secUntilNext <= 0 || secUntilNext > (int)intervalSec) secUntilNext = intervalSec;
-        Serial.printf("[SINKRONISASI JADWAL] Menunggu %d detik menuju siklus berikutnya (Interval: %lu dtk)...\n",
-          secUntilNext, (unsigned long)intervalSec);
       }
-      // Tunggu dalam potongan 200ms agar responsif seketika jika mode uji diaktifkan
       int waitMs = secUntilNext * 1000;
       while (waitMs > 0 && !webServerMgr.isTestModeActive()) {
         int chunk = (waitMs > 200) ? 200 : waitMs;
@@ -242,71 +324,66 @@ void samplingTask(void *pvParameters) {
 }
 
 // ==========================================
-// FREERTOS TASK 2: HEALTH & NETWORK MONITOR (CORE 0)
+// FREERTOS TASK 2: HEALTH & NETWORK MONITOR (CORE 0) - MODE PORTAL
 // ==========================================
 void healthTask(void *pvParameters) {
   esp_task_wdt_add(NULL);
   unsigned long lastWdtFeedMs = 0;
+  bool portalDiagSent = false;
 
   while (true) {
     unsigned long now = millis();
 
-    // 1. Feed Watchdog Timer setiap 1 detik
     if (now - lastWdtFeedMs >= 1000) {
       feedWatchdog();
       lastWdtFeedMs = now;
     }
 
-    // 2. MQTT network loop
+    // MQTT network loop (memproses ack & cmd)
     mqttMgr.loop();
 
-    // 2b. Terapkan ulang konfigurasi broker bila diubah lewat portal /settings
+    // Terapkan ulang konfigurasi broker bila diubah lewat portal /settings
     if (webServerMgr.consumeMqttConfigDirty()) {
       mqttMgr.reconfigure();
     }
 
-    // 3. Web Server background & DNS
+    // Web Server background & DNS
     webServerMgr.loop();
+
+    // Mode uji dari perintah server habis waktunya -> laporkan mode normal
+    if (webServerMgr.consumeTestExpired() && webServerMgr.getTestCmdId()[0]) {
+      mqttMgr.publishCmdAck(webServerMgr.getTestCmdId(), "applied");
+    }
+
+    if (mqttMgr.isRestartRequested()) {
+      doRemoteRestart();
+    }
 
     // Evaluasi kesehatan periodik (setiap 30 detik)
     if (now - lastHealthPollMs >= 30000) {
       lastHealthPollMs = now;
-
-      // Cek Sensor A16 jika gagal 5 siklus berturut-turut
       if (sensor.getConsecutiveFailures() >= 5) {
         mqttMgr.publishAlert(
           "SENSOR_DISCONNECTED", "CRITICAL",
           "Sensor A16 tidak merespons 5 siklus berturut-turut. Periksa koneksi kabel TX/RX dan power sensor."
         );
       }
-
-      // Cek Heap Memory
       if (esp_get_free_heap_size() < 20480) {
         mqttMgr.publishAlert("HEAP_LOW", "WARNING", "Sisa heap memory ESP32 rendah (<20KB).");
       }
     }
 
-    // 3b. Cek jika teknisi atau timer meminta tidur
     if (webServerMgr.isSleepRequested()) {
       enterDeepSleep();
     }
 
-    // 4. Laporan Diagnostik
-    //
-    // Gate lama (`now - lastHourlyDiagMs > DIAGNOSTICS_MS`, 1 jam) TIDAK PERNAH
-    // tercapai: healthTask hanya hidup di mode portal yang maksimum 180 detik,
-    // dan millis() reset setiap deep sleep. Akibatnya payload diagnostik -
-    // kanal terkaya yang dimiliki alat ini - belum pernah terkirim sekali pun.
-    //
-    // Sekarang: kirim sekali segera setelah MQTT tersambung, lalu berkala.
-    static bool portalDiagSent = false;
-    bool diagDue = (!portalDiagSent && mqttMgr.isConnected()) ||
-                   (portalDiagSent && now - lastHourlyDiagMs > DIAGNOSTICS_MS);
-    if (diagDue && mqttMgr.isConnected()) {
-      if (mqttMgr.publishDiagnostics(bootStats, sdLogger.getPendingCount())) {
-        portalDiagSent = true;
-        lastHourlyDiagMs = now;
-      }
+    // Diagnostik: boot portal bukan wake deep sleep -> kirim segera setelah
+    // MQTT tersambung, lalu berkala selama portal masih hidup.
+    if (mqttMgr.isConnected() &&
+        (!portalDiagSent || now - lastHourlyDiagMs > DIAGNOSTICS_MS)) {
+      maybePublishDiagnostics(true, nullptr);
+      portalDiagSent = true;
+      lastHourlyDiagMs = now;
     }
 
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -320,37 +397,34 @@ void enterDeepSleep() {
   static bool sleepInProgress = false;
   if (sleepInProgress) return;
 
-  // PENTING: validasi dilakukan SEBELUM memasang latch.
-  //
-  // Versi lama memasang sleepInProgress = true lebih dulu, lalu `return` dari
-  // cabang mode-uji tanpa meresetnya. Akibatnya satu penolakan tidur saja
-  // membuat enterDeepSleep() menjadi no-op PERMANEN sampai reset manual -
-  // perangkat terjaga ~100 mA tanpa batas dan baterai 3000 mAh habis dalam
-  // ~30 jam. Pemicunya sepele: memakai mode uji satu kali lewat portal,
-  // MQTT, atau perintah serial 't'.
+  // PENTING: validasi dilakukan SEBELUM memasang latch. Versi lama memasang
+  // latch lebih dulu lalu `return` dari cabang mode uji tanpa meresetnya,
+  // sehingga enterDeepSleep() menjadi no-op PERMANEN dan baterai terkuras.
   if (webServerMgr.isTestModeActive()) {
-    Serial.println("[SLEEP DITOLAK] Mode Test 1 Detik sedang aktif. Deep sleep ditunda.");
+    Serial.println("[SLEEP DITOLAK] Mode uji sedang aktif. Deep sleep ditunda.");
     return;
   }
 
   sleepInProgress = true;
   feedWatchdog();
-  uint32_t intervalSec = webServerMgr.getSettings().samplingIntervalSec;
-  if (intervalSec < 15) intervalSec = 15;
+  const uint32_t intervalSec = webServerMgr.getSettings().samplingIntervalSec;
 
-  Serial.printf("\n[SLEEP] Menyiapkan Deep Sleep selama %lu detik (%lu menit)...\n",
+  Serial.printf("\n[SLEEP] Deep Sleep selama %lu detik (%lu menit)...\n",
     (unsigned long)intervalSec, (unsigned long)(intervalSec / 60));
   Serial.println("   (Tekan tombol BOOT pada GPIO 0 atau reset untuk membuka kembali Web Portal)");
   Serial.flush();
 
-  // Matikan daya sensor A16 dan kunci pin power LOW selama Deep Sleep.
-  // Pada jalur duty-cycle sensor sudah dimatikan sejak Fase 2; pemanggilan
-  // ini tetap diperlukan untuk jalur portal dan bersifat idempoten.
+  // Matikan daya sensor A16 dan kunci pin power LOW selama Deep Sleep (idempoten).
   sensor.powerOff();
 
+  sdLogger.persistSyncState();
+  saveWifiCache();  // Jalur portal: koneksi STA yang sedang hidup jadi cache koneksi cepat
+  if (rtcDiagMagic == DIAG_STATE_MAGIC) {
+    rtcDiagElapsedSec += intervalSec + millis() / 1000;
+  }
+
   // Lepaskan bus SPI MicroSD & isolasi pinnya. No-op kecuali
-  // ENABLE_SD_POWERDOWN_ON_SLEEP di config.h di-set true (default false,
-  // belum teruji pada hardware - baca prosedur uji bench di sdcard_logger.cpp).
+  // ENABLE_SD_POWERDOWN_ON_SLEEP di config.h di-set true.
   sdLogger.prepareForDeepSleep();
 
   if (webServerMgr.isApActive()) {
@@ -368,202 +442,78 @@ void enterDeepSleep() {
 
 void executeScheduledSamplingCycle() {
   persistentReadingCount++;
-  uint32_t intervalSec = webServerMgr.getSettings().samplingIntervalSec;
-  if (intervalSec < 15) intervalSec = 15;
+  DeviceSettings &s = webServerMgr.getSettings();
 
   Serial.printf("\n==================================================\n");
-  Serial.printf("[FAST DUTY CYCLE #%d] Bangun dari Deep Sleep (Interval: %lu dtk)\n",
-    persistentReadingCount, (unsigned long)intervalSec);
+  Serial.printf("[DUTY CYCLE #%d] Bangun dari Deep Sleep (Interval: %lu dtk)\n",
+    persistentReadingCount, (unsigned long)s.samplingIntervalSec);
   Serial.printf("==================================================\n");
 
   feedWatchdog();
   sdLogger.begin();
 
-  // ========================================================================
-  //  FASE 1 - Jaringan & waktu, SEBELUM sensor dinyalakan
-  // ========================================================================
-  //  Urutan lama: sensor ON -> baca -> timestamp -> tulis SD -> WiFi -> MQTT,
-  //  dengan sensor tetap bertenaga sepanjang seluruh fase jaringan (hingga
-  //  37 detik pada 20-30 mA). Urutan baru memberi tiga perbaikan sekaligus:
-  //
-  //   1. Sensor hanya bertenaga ~2 detik, bukan sampai 37 detik.
-  //   2. NTP sudah sempat menyelesaikan sinkronisasi SEBELUM LogRecord
-  //      dibangun, sehingga timestamp-nya benar. Pada urutan lama, record
-  //      selalu memakai jam yang belum terkoreksi.
-  //   3. Burst radio saat asosiasi (350-500 mA) tidak lagi bertumpuk dengan
-  //      arus idle sensor, menurunkan puncak arus - relevan karena firmware
-  //      ini sendiri melacak brownout_count.
-  //
-  //  Fase ini TIDAK boleh menjadi syarat pembacaan sensor: bila WiFi gagal,
-  //  sensor tetap wajib dibaca dan dicatat offline ke MicroSD.
-  DeviceSettings &s = webServerMgr.getSettings();
-  bool wifiUp = false;
-
-  if (strlen(s.wifiSsid) > 0) {
-    Serial.printf("[WiFi] Menghubungkan ke %s...\n", s.wifiSsid);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(s.wifiSsid, s.wifiPass);
-
-    unsigned long wifiStart = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 12000) {
-      delay(200);
-      feedWatchdog();
-    }
-
-    wifiUp = (WiFi.status() == WL_CONNECTED);
-    if (wifiUp) {
-      Serial.printf("[WiFi] Terhubung! IP: %s\n", WiFi.localIP().toString().c_str());
-      // SNTP asinkron: dipicu sekarang, resolusinya berjalan selama fase
-      // sensor di bawah (1.5-6 detik) - tidak menambah waktu blocking.
-      configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
-    } else {
-      Serial.println("[WiFi] Timeout koneksi. Data akan tersimpan di MicroSD.");
+  // 1-2. Jaringan & waktu, SEBELUM sensor dinyalakan: sensor hanya bertenaga
+  // ~2 detik, timestamp memakai jam yang sudah dikoreksi NTP, dan puncak arus
+  // asosiasi radio tidak bertumpuk dengan arus sensor. Kegagalan WiFi TIDAK
+  // menghalangi pembacaan - record tetap dicatat offline ke MicroSD.
+  bool wifiUp = (strlen(s.wifiSsid) > 0) && connectWifi(s);
+  if (wifiUp) {
+    // Non-blocking setiap bangun; tunggu HANYA bila jam belum valid.
+    configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
+    if (!isSystemTimeValid()) {
+      unsigned long ntpStart = millis();
+      while (!isSystemTimeValid() && millis() - ntpStart < NTP_WAIT_MS) {
+        delay(50);
+        feedWatchdog();
+      }
+      Serial.printf("[NTP] Jam %s\n", isSystemTimeValid() ? "tersinkron" : "belum sinkron (record ts 0)");
     }
   }
 
-  // ========================================================================
-  //  FASE 2 - Akuisisi sensor (jendela daya sensor sesingkat mungkin)
-  // ========================================================================
+  // 3. Sensor ON -> baca (median 9) -> sensor OFF
   sensor.powerOn();
   A16Reading reading = sensor.readFilteredDistance(9);
-  // Daya sensor dicabut SEGERA setelah pembacaan, tidak menunggu deep sleep.
-  // Inilah tujuan rangkaian pemutus daya P-MOSFET yang dibangun - sebelumnya
-  // firmware tidak memanfaatkannya sampai siklus benar-benar berakhir.
   sensor.powerOff();
 
-  const char *dataSource = "none";
-  CalibrationData calib = mqttMgr.getCalibration();
-  float effectiveDist = 0.0f;
-  float waterLevel = 0.0f;
+  // 4. Record -> satu baris TF1. Backlog dihitung SEBELUM record ini ditulis.
+  LogRecord rec = makeRecord(reading, true);
+  const bool hadBacklog = sdLogger.hasBacklog();
+  writeRecordToSd(rec);
+  printRecord("SIKLUS", rec);
 
-  if (reading.isValid) {
-    dataSource = (reading.validSamples > 0) ? "live" : "hold";
-    effectiveDist = (reading.filteredDistanceCm > 0.0f) ? reading.filteredDistanceCm : reading.rawDistanceCm;
-    waterLevel = calib.sensorHeightCm - (effectiveDist * calib.slope + calib.offsetCm);
-  } else if (reading.isBlindSpot) {
-    dataSource = "blind_spot";
-    effectiveDist = 50.0f;
-    waterLevel = calib.sensorHeightCm - (effectiveDist * calib.slope + calib.offsetCm);
-  } else {
-    dataSource = "error";
-  }
-
-  // ========================================================================
-  //  FASE 3 - Bangun record & simpan ke MicroSD
-  // ========================================================================
-  //  Timestamp diambil DI SINI, setelah Fase 1 memicu NTP dan Fase 2 memberi
-  //  SNTP waktu 1.5-6 detik untuk menyelesaikan sinkronisasi. Pada urutan
-  //  lama record dibangun sebelum WiFi tersambung, sehingga selalu memakai
-  //  jam yang belum terkoreksi.
-  LogRecord record;
-  memset(&record, 0, sizeof(record));
-  time_t now = time(nullptr);
-  struct tm timeinfo;
-  if (now > 1700000000 && localtime_r(&now, &timeinfo)) {
-    time_t minAligned = (now / 60) * 60;
-    struct tm alignedTm;
-    localtime_r(&minAligned, &alignedTm);
-    strftime(record.date, sizeof(record.date), "%Y-%m-%d", &alignedTm);
-    strftime(record.time, sizeof(record.time), "%H:%M:00", &alignedTm);
-    record.minute = (uint8_t)alignedTm.tm_min;
-    record.timestamp = (uint32_t)minAligned;
-  } else {
-    uint32_t upSec = millis() / 1000;
-    uint32_t upAligned = (upSec / 60) * 60;
-    uint32_t upMin = (upAligned / 60) % 60;
-    uint32_t upHour = (upAligned / 3600) % 24;
-    uint32_t upDay = 1 + (upAligned / 86400);
-    snprintf(record.date, sizeof(record.date), "1970-01-%02u", upDay > 31 ? 31 : upDay);
-    snprintf(record.time, sizeof(record.time), "%02u:%02u:00", upHour, upMin);
-    record.minute = (uint8_t)upMin;
-    record.timestamp = upAligned;
-  }
-
-  record.rawDistanceCm = reading.rawDistanceCm;
-  record.filteredDistanceCm = effectiveDist;
-  record.waterLevelCm = waterLevel;
-  record.temperatureC = reading.temperatureC;
-  record.isSent = false;
-
-  String filename = webServerMgr.getCurrentLogFilename();
-  if (!sdLogger.appendRecord(filename, record)) {
-    Serial.printf("[SD GAGAL] Sampel %s TIDAK tersimpan ke %s (status: %s, total gagal: %lu)\n",
-      record.time, filename.c_str(), sdLogger.getSdStatus(),
-      (unsigned long)sdLogger.getWriteFailCount());
-  }
-
-  const char *sensorErr = (!reading.isValid && reading.errorMsg.length() > 0)
-                            ? reading.errorMsg.c_str() : nullptr;
-
-  // ========================================================================
-  //  FASE 4 - Pengiriman via MQTT (sensor sudah dimatikan sejak Fase 2)
-  // ========================================================================
+  // 5-9. MQTT: backlog -> live -> perintah -> (mode uji) -> diagnostik
   if (wifiUp) {
     mqttMgr.begin();
-
     unsigned long mqttStart = millis();
-    while (!mqttMgr.isConnected() && millis() - mqttStart < 8000) {
+    while (!mqttMgr.isConnected() && millis() - mqttStart < MQTT_CONNECT_WAIT_MS) {
       mqttMgr.loop();
-      delay(200);
+      delay(100);
       feedWatchdog();
     }
 
     if (mqttMgr.isConnected()) {
-        bool ok = mqttMgr.publishReading(record, persistentReadingCount, dataSource, sensorErr);
-        if (ok) {
-          record.isSent = true;
-          sdLogger.markRecordSent(filename, record.timestamp);
-          Serial.printf("[MQTT] Data terkirim: Level=%.1f cm | Jarak=%.1f cm\n", waterLevel, reading.rawDistanceCm);
-        }
-
-        // Diagnostik dikirim SEKALI PER BANGUN di sini - inilah satu-satunya
-        // tempat yang benar-benar terjangkau di mode duty-cycle. Dilaporkan
-        // lewat topik `diagnostics` (state), BUKAN `alert` (event), karena
-        // handleAlert di backend tidak punya cooldown/dedup sehingga publish
-        // per siklus akan membanjiri tabel device_alerts 96x/hari per alat.
-        mqttMgr.publishDiagnostics(bootStats, sdLogger.getPendingCount(), sensorErr);
-        // Kirim semua buffer offline di MicroSD hingga tuntas atau batas 15 detik
-        unsigned long syncStart = millis();
-        while (mqttMgr.isConnected() && (mqttMgr.isBulkSyncPending() || sdLogger.getPendingCount() > 0) && (millis() - syncStart < 15000)) {
-          mqttMgr.loop();
-          if (!mqttMgr.isBulkSyncPending() && sdLogger.getPendingCount() > 0) {
-            mqttMgr.triggerBulkSync(sdLogger);
-          }
-          delay(50);
-          feedWatchdog();
-        }
-
-        // Jendela mendengarkan pesan retained (config/interval, kalibrasi).
-        //
-        // Versi lama memutar loop ini SELALU penuh 2500 ms tanpa syarat
-        // keluar. Biayanya: 2,5 s x 96 siklus x ~100 mA = ~6,7 mAh/hari,
-        // sekitar 40% dari seluruh anggaran daya aktif - untuk kanal yang
-        // hampir selalu kosong. Pesan retained sendiri sudah dikirim broker
-        // bersama SUBACK, jadi tiba dalam ratusan milidetik pertama.
-        //
-        // Sekarang: plafon 300 ms, dan keluar lebih awal begitu ada perubahan
-        // yang benar-benar terjadi (mode uji / interval diubah dari server).
-        const uint32_t intervalBefore = webServerMgr.getSettings().samplingIntervalSec;
-        unsigned long listenStart = millis();
-        while (millis() - listenStart < 300) {
-          mqttMgr.loop();
-          if (webServerMgr.isTestModeActive() ||
-              webServerMgr.getSettings().samplingIntervalSec != intervalBefore) {
-            break;  // Perintah sudah diterima, tidak perlu menunggu sisa jendela
-          }
-          delay(25);
-          feedWatchdog();
-        }
+      mqttMgr.runSyncCycle(rec, hadBacklog);
+      if (mqttMgr.isRestartRequested()) doRemoteRestart();
 
       if (webServerMgr.isTestModeActive()) {
-        Serial.println("[DUTY CYCLE] Mode Test 1 Detik diaktifkan via MQTT! Me-restart ke mode aktif...");
-        delay(200);
-        ESP.restart();
-        return;
+        runInlineTestMode();
+        if (mqttMgr.isRestartRequested()) doRemoteRestart();
       }
+
+      maybePublishDiagnostics(bootStats.reasonStr != "DEEPSLEEP_WAKE", rec.err);
+      mqttMgr.loopFor(50);  // Beri kesempatan paket terakhir keluar sebelum radio mati
+    } else {
+      noteNetFail(mqttMgr.getLastConnectRc());
+      Serial.printf("[MQTT] Broker tidak terjangkau (rc=%d). Record menunggu sebagai backlog.\n",
+        mqttMgr.getLastConnectRc());
     }
+  } else if (strlen(s.wifiSsid) > 0) {
+    noteNetFail(NET_RC_WIFI_FAIL);
   }
 
+  // Lama menyala bangun ini (boot -> tidur), dilaporkan di diagnostik berikutnya
+  rtcWake.awakeMs = millis();
+  if (rtcWake.awakeMs > rtcWake.awakeMaxMs) rtcWake.awakeMaxMs = rtcWake.awakeMs;
   enterDeepSleep();
 }
 
@@ -601,8 +551,9 @@ void setup() {
     delay(500);
   }
 
-  // 2. Load settings NVS awal
+  // 2. Load settings NVS awal + kursor sinkronisasi (RTC, atau NVS setelah cold boot)
   webServerMgr.loadSettings();
+  sdLogger.loadSyncState();
 
   // 3. Evaluasi penyebab bangun (Wake Reason)
   esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
@@ -629,19 +580,6 @@ void setup() {
   webServerMgr.begin(&sdLogger);
   mqttMgr.begin();
 
-  // Telemetri awal agar portal langsung memiliki data awal sebelum pembacaan sensor pertama
-  TelemetrySnapshot initSnap;
-  memset(&initSnap, 0, sizeof(initSnap));
-  initSnap.signalRssi = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
-  initSnap.sdCardOk = sdLogger.isReady();
-  initSnap.pendingLogs = sdLogger.getPendingCount();
-  initSnap.wifiConnected = (WiFi.status() == WL_CONNECTED);
-  initSnap.mqttConnected = mqttMgr.isConnected();
-  initSnap.temperatureC = readDieTemperatureC();
-  strncpy(initSnap.dataSource, "standby", sizeof(initSnap.dataSource) - 1);
-  snprintf(initSnap.lastSampleTime, sizeof(initSnap.lastSampleTime), "Standby");
-  webServerMgr.updateTelemetry(initSnap);
-
   xTaskCreatePinnedToCore(
     samplingTask,
     "SamplingTask",
@@ -664,7 +602,7 @@ void setup() {
 
   Serial.printf("[SYSTEM] TerraFlow AWLR running for Device '%s' with Multi-Device Unified Firmware.\n",
     webServerMgr.getEffectiveDeviceId().c_str());
-  Serial.println("[TIPS] Tekan 't' di Serial Monitor kapan saja untuk mulai pengujian 1 detik (seperti sensor_test.cpp)!");
+  Serial.println("[TIPS] Tekan 't' di Serial Monitor untuk mode uji 1 detik (60 dtk), '?' untuk bantuan.");
 }
 
 void loop() {
@@ -674,21 +612,24 @@ void loop() {
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c == 't' || c == 'T') {
-      Serial.println("\n[SERIAL CMD] Mengaktifkan Mode Uji Cepat 1 Detik (Durasi 60 detik)...");
-      webServerMgr.setTestMode(true, 60);
+      Serial.println("\n[SERIAL CMD] Mode uji 1 detik selama 60 detik...");
+      webServerMgr.startTestMode(TEST_DURATION_DEFAULT_SEC, "");
+      webServerMgr.extendPortalWindow();
     } else if (c == 'q' || c == 'Q') {
-      Serial.println("\n[SERIAL CMD] Menghentikan Mode Uji Cepat, kembali ke siklus normal...");
-      webServerMgr.setTestMode(false);
+      Serial.println("\n[SERIAL CMD] Menghentikan mode uji...");
+      webServerMgr.stopTestMode();
     } else if (c == '1' || c == 'p' || c == 'P') {
+      webServerMgr.setSensorHeldOff(false);
       sensor.powerOn();
       Serial.println("\n[SERIAL CMD] Sakelar Daya Sensor: ON (Aktif)");
     } else if (c == '0' || c == 'o' || c == 'O') {
+      webServerMgr.setSensorHeldOff(true);
       sensor.powerOff();
       Serial.println("\n[SERIAL CMD] Sakelar Daya Sensor: OFF (Mati)");
     } else if (c == '?' || c == 'h' || c == 'H') {
       Serial.println("\n--- BANTUAN PERINTAH SERIAL TERRAFLOW ---");
-      Serial.println("  't'     : Mulai mode pengujian 1 detik seperti sensor_test.cpp (60 dtk)");
-      Serial.println("  'q'     : Hentikan mode pengujian (kembali ke siklus normal)");
+      Serial.println("  't'     : Mulai mode uji 1 detik (60 dtk)");
+      Serial.println("  'q'     : Hentikan mode uji");
       Serial.println("  '1'/'p' : Nyalakan daya sensor manual (GPIO 9 HIGH)");
       Serial.println("  '0'/'o' : Matikan daya sensor manual (GPIO 9 LOW)");
       Serial.println("----------------------------------------");

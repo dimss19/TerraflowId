@@ -47,14 +47,12 @@ public:
   
   int getConsecutiveFailures() const { return consecutiveFails; }
   void resetFailureCount() { consecutiveFails = 0; }
-  float getLastValidDistance() const { return lastValidDistance; }
   bool isPowered() const { return powerState; }
   // markUartDirty() dihapus: satu-satunya pemanggilnya adalah
   // RtcManager::releaseBus(), yang ikut hilang bersama modul rtc_mgr.
 
 private:
   int consecutiveFails;
-  float lastValidDistance;
   bool uartActive;
   bool powerState;
   std::vector<float> fastHistory;
@@ -62,8 +60,14 @@ private:
   void attachUart();
   void flushRx();
   // Membaca satu frame valid [0xFF, H, L, SUM]. Return true bila frame lolos checksum.
-  bool readFrame(uint16_t &distMm, unsigned long timeoutMs, uint8_t *outHex = nullptr);
+  bool readFrame(uint16_t &distMm, unsigned long timeoutMs, uint8_t *outHex = nullptr,
+                 bool *sawBadChecksum = nullptr);
 };
+
+// Kode error ringkas untuk kolom `err` file TF1 dan field `sensor_error` MQTT:
+// "0" (OK), "NE" (no echo), "TO" (tidak ada frame), "CK" (checksum gagal),
+// "OR" (di luar jangkauan, termasuk zona buta), "ER" (lainnya).
+const char *a16ErrorCode(const String &errorMsg);
 
 extern SensorA16 sensor;
 

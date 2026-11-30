@@ -1,13 +1,91 @@
 #include "sdcard_logger.h"
 #include <driver/rtc_io.h>
 #include <driver/gpio.h>
+#include <Preferences.h>
 #include "config.h"
+#include "timekeeping.h"
 
 #include <algorithm>
 
+// ============================================================================
+//  Kursor sinkronisasi di RTC slow memory (bertahan melewati deep sleep)
+// ============================================================================
+//  Pada boot selain wake deep sleep isi RTC_DATA_ATTR diinisialisasi ulang,
+//  sehingga magic tidak cocok dan kursor dimuat dari NVS (lihat loadSyncState).
+#define SYNC_STATE_MAGIC 0x54463153UL  // "TF1S"
+RTC_DATA_ATTR static uint32_t rtcSyncMagic = 0;
+RTC_DATA_ATTR static uint32_t rtcSyncedUpTo = 0;     // Semua ts <= nilai ini sudah di server
+RTC_DATA_ATTR static uint32_t rtcPersistedUpTo = 0;  // Nilai terakhir yang tertulis di NVS
+RTC_DATA_ATTR static uint32_t rtcLastRecordTs = 0;   // ts record terakhir yang tertulis ke SD
+RTC_DATA_ATTR static bool rtcBacklogUnknown = true;  // Setelah cold boot: wajib pindai sekali
+RTC_DATA_ATTR static uint32_t rtcPendingEstimate = 0;
+
+static const char *SYNC_NVS_NS = "terraflow";
+static const char *SYNC_NVS_KEY = "sync_upto";
+static const char *UNSYNCED_PATH = "/data/unsynced.txt";
+
+// Tanggal WIB (YYYYMMDD) dari epoch. TZ "WIB-7" dipasang di setup().
+static uint32_t wibDayCode(uint32_t epoch) {
+  time_t t = (time_t)epoch;
+  struct tm tmv;
+  if (!localtime_r(&t, &tmv)) return 0;
+  return (uint32_t)(tmv.tm_year + 1900) * 10000UL + (uint32_t)(tmv.tm_mon + 1) * 100UL +
+         (uint32_t)tmv.tm_mday;
+}
+
+static String dayCodePath(uint32_t dayCode) {
+  char buf[24];
+  snprintf(buf, sizeof(buf), "/data/%04lu-%02lu-%02lu.txt",
+    (unsigned long)(dayCode / 10000UL), (unsigned long)((dayCode / 100UL) % 100UL),
+    (unsigned long)(dayCode % 100UL));
+  return String(buf);
+}
+
+// "YYYY-MM-DD.txt" -> YYYYMMDD, 0 bila nama bukan berkas TF1 harian.
+static uint32_t parseDayFileName(const String &fn) {
+  if (fn.length() != 14 || !fn.endsWith(".txt") || fn[4] != '-' || fn[7] != '-') return 0;
+  static const int digitPos[] = {0, 1, 2, 3, 5, 6, 8, 9};
+  for (int i : digitPos) {
+    if (!isdigit((unsigned char)fn[i])) return 0;
+  }
+  return (uint32_t)fn.substring(0, 4).toInt() * 10000UL +
+         (uint32_t)fn.substring(5, 7).toInt() * 100UL + (uint32_t)fn.substring(8, 10).toInt();
+}
+
+// Kolom angka TF1: "-" = kosong
+static bool parseTf1Value(const char *tok, int32_t &out) {
+  if (strcmp(tok, "-") == 0) { out = TF1_NO_VALUE; return true; }
+  char *end = nullptr;
+  long v = strtol(tok, &end, 10);
+  if (end == tok || *end != '\0') return false;
+  out = (int32_t)v;
+  return true;
+}
+
+// Parse satu baris "<ts> <raw_mm> <lvl_mm> <err>". Header '#', ts 0, atau
+// baris rusak -> false.
+static bool parseTf1Line(char *line, LogRecord &rec) {
+  if (line[0] == '#' || line[0] == '\0') return false;
+  char *save = nullptr;
+  char *tTs = strtok_r(line, " \r", &save);
+  char *tRaw = strtok_r(nullptr, " \r", &save);
+  char *tLvl = strtok_r(nullptr, " \r", &save);
+  char *tErr = strtok_r(nullptr, " \r", &save);
+  if (!tTs || !tRaw || !tLvl || !tErr || strlen(tErr) > 2) return false;
+  char *end = nullptr;
+  unsigned long ts = strtoul(tTs, &end, 10);
+  if (end == tTs || *end != '\0' || ts == 0) return false;
+  rec.timestamp = (uint32_t)ts;
+  if (!parseTf1Value(tRaw, rec.rawMm) || !parseTf1Value(tLvl, rec.levelMm)) return false;
+  strncpy(rec.err, tErr, sizeof(rec.err) - 1);
+  rec.err[sizeof(rec.err) - 1] = '\0';
+  return true;
+}
+
 SdCardLogger::SdCardLogger()
-  : ready(false), spiBus(FSPI), pendingCount(0), consecutiveErrors(0),
-    writeFailCount(0), lastWriteError(nullptr), sdMutex(NULL) {}
+  : ready(false), spiBus(FSPI), consecutiveErrors(0),
+    writeFailCount(0), lastWriteError(nullptr), sdMutex(NULL),
+    backlogDayIdx(0), backlogOffset(0), backlogAfterTs(0), backlogBeforeTs(0) {}
 
 bool SdCardLogger::noteWriteFailure(const char *reasonCode, const char *detail) {
   writeFailCount++;
@@ -81,9 +159,8 @@ void SdCardLogger::prepareForDeepSleep() {
 
 bool SdCardLogger::sdLock(uint32_t waitMs) {
   if (!sdMutex) return true;
-  // Mutex REKURSIF: beberapa jalur memanggil sdLock() di dalam sdLock()
-  // (mis. getUnsentRecords -> readSentLedger). Dengan mutex biasa,
-  // pemanggilan kedua akan timeout dan mengembalikan nilai kosong.
+  // Mutex REKURSIF: autoRecover() dapat dipanggil dari jalur yang sudah
+  // memegang mutex. Dengan mutex biasa pemanggilan kedua akan timeout.
   return xSemaphoreTakeRecursive(sdMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE;
 }
 
@@ -207,11 +284,10 @@ bool SdCardLogger::autoRecover() {
 void SdCardLogger::initDirectories() {
   if (!ready) return;
   if (!SD.exists("/data")) SD.mkdir("/data");
-  if (!SD.exists("/sent")) SD.mkdir("/sent");
   if (!SD.exists("/logs")) SD.mkdir("/logs");
 }
 
-bool SdCardLogger::appendRecord(const String &filename, const LogRecord &record) {
+bool SdCardLogger::appendRecord(const LogRecord &record, const char *deviceId, int32_t sensorHeightMm) {
   if (!ready) {
     autoRecover();
     if (!ready) {
@@ -220,12 +296,11 @@ bool SdCardLogger::appendRecord(const String &filename, const LogRecord &record)
   }
 
   if (!sdLock(1500)) {
-    // Penyebab tersering: getUnsentRecords() menahan mutex selama 1-3 detik
-    // saat memindai seluruh file log, melebihi batas tunggu 1500 ms di sini.
     return noteWriteFailure("lock_busy", "Timeout menunggu mutex SD (1500 ms)");
   }
 
-  String path = "/data/" + filename;
+  const String path = (record.timestamp > 0) ? dayCodePath(wibDayCode(record.timestamp))
+                                             : String(UNSYNCED_PATH);
 
   File file = SD.open(path, FILE_APPEND);
   if (!file) {
@@ -249,141 +324,39 @@ bool SdCardLogger::appendRecord(const String &filename, const LogRecord &record)
   }
 
   consecutiveErrors = 0;
-  lastWriteError = nullptr;  // Tulis berhasil -> status kembali "ok"
 
   // Dihitung SETELAH remount: bila kartu baru saja di-remount, berkasnya bisa
-  // benar-benar baru dan header CSV wajib ditulis. Menghitungnya sebelum
-  // autoRecover() (perilaku lama) membuat header hilang pada kasus itu.
-  bool isNewFile = (file.size() == 0);
-
-  if (isNewFile) {
-    file.println("date,time,minute,timestamp,raw_distance_cm,filtered_distance_cm,water_level_cm,temperature_c,sent");
+  // benar-benar baru dan header wajib ditulis.
+  char line[112];
+  int n = 0;
+  if (file.size() == 0) {
+    n = snprintf(line, sizeof(line), "#TF1 %s H=%ld\n", deviceId, (long)sensorHeightMm);
+    if (n < 0 || n >= (int)sizeof(line)) n = 0;
   }
 
-  char fallbackDate[16] = "1970-01-01";
-  char fallbackTime[16] = "00:00:00";
-  time_t nowSec = time(nullptr);
-  struct tm ti;
-  if (nowSec > 1700000000 && localtime_r(&nowSec, &ti)) {
-    strftime(fallbackDate, sizeof(fallbackDate), "%Y-%m-%d", &ti);
-    strftime(fallbackTime, sizeof(fallbackTime), "%H:%M:%S", &ti);
-  }
+  char rawBuf[12], lvlBuf[12];
+  if (record.rawMm == TF1_NO_VALUE) strcpy(rawBuf, "-");
+  else snprintf(rawBuf, sizeof(rawBuf), "%ld", (long)record.rawMm);
+  if (record.levelMm == TF1_NO_VALUE) strcpy(lvlBuf, "-");
+  else snprintf(lvlBuf, sizeof(lvlBuf), "%ld", (long)record.levelMm);
 
-  char line[160];
-  snprintf(line, sizeof(line), "%s,%s,%u,%lu,%.1f,%.1f,%.1f,%.1f,%d",
-    record.date[0] ? record.date : fallbackDate,
-    record.time[0] ? record.time : fallbackTime,
-    record.minute,
-    (unsigned long)record.timestamp,
-    record.rawDistanceCm,
-    record.filteredDistanceCm,
-    record.waterLevelCm,
-    record.temperatureC,
-    record.isSent ? 1 : 0
-  );
+  n += snprintf(line + n, sizeof(line) - n, "%lu %s %s %s\n",
+    (unsigned long)record.timestamp, rawBuf, lvlBuf, record.err);
 
-  file.println(line);
+  // Satu kali tulis per siklus: header (bila berkas baru) + baris record
+  size_t written = file.write((const uint8_t *)line, n);
   file.close();
   sdUnlock();
 
-  if (!record.isSent) {
-    incrementPending();
+  if (written != (size_t)n) {
+    return noteWriteFailure("write_fail", "Jumlah byte tertulis tidak sesuai");
   }
+  lastWriteError = nullptr;  // Tulis berhasil -> status kembali "ok"
 
-  return true;
-}
-
-// ==============================================================
-//  Ledger "sudah terkirim" (append-only)
-// ==============================================================
-//  Kolom `sent` pada CSV tidak pernah bisa ditulis ulang di tempat
-//  (Filesystem ESP32 tidak mendukung O_RDWR), dan rewrite penuh
-//  tiap menit menguras umur MicroSD. Karena itu penandaan
-//  "sudah terkirim" disimpan pada file ledger terpisah per hari -
-//  hanya append, jauh lebih murah untuk kartu.
-//
-//  Format: satu epoch (detik) per baris, diurutkan menaik.
-
-String SdCardLogger::sentLedgerPathFor(const String &filename) const {
-  String base = filename;
-  if (base.endsWith(".csv")) {
-    base = base.substring(0, base.length() - 4);
+  if (record.timestamp > 0) {
+    rtcLastRecordTs = record.timestamp;
+    rtcPendingEstimate++;
   }
-  return "/data/.sent_" + base;
-}
-
-std::vector<uint32_t> SdCardLogger::readSentLedger(const String &filename) {
-  std::vector<uint32_t> out;
-  if (!ready) return out;
-
-  const String path = sentLedgerPathFor(filename);
-
-  // Cache per berkas supaya tidak dibaca berulang
-  if (sentLedgerCachedFor == filename) {
-    return sentLedgerCache;
-  }
-
-  if (!sdLock(1500)) return out;
-  File file = SD.open(path, FILE_READ);
-  if (file) {
-    while (file.available()) {
-      String line = file.readStringUntil('\n');
-      line.trim();
-      if (line.length() == 0) continue;
-      out.push_back((uint32_t)line.toInt());
-    }
-    file.close();
-  }
-
-  // Urutkan menaik agar bisa dicek dengan binary search.
-  // Cache diperbarui di dalam critical section agar aman bila dua task
-  // (sampling & MQTT) sama-sama accessing ledger.
-  std::sort(out.begin(), out.end());
-  sentLedgerCache = out;
-  sentLedgerCachedFor = filename;
-
-  sdUnlock();
-  return out;
-}
-
-bool SdCardLogger::appendToSentLedger(const String &filename, uint32_t timestamp) {
-  if (!ready) return false;
-  if (!sdLock(1500)) return false;
-
-  const String path = sentLedgerPathFor(filename);
-  bool ok = false;
-  File file = SD.open(path, FILE_APPEND);
-  if (file) {
-    file.printf("%lu\n", (unsigned long)timestamp);
-    file.close();
-    ok = true;
-  } else {
-    // Ledger belum ada -> buat baru
-    file = SD.open(path, FILE_WRITE);
-    if (file) {
-      file.printf("%lu\n", (unsigned long)timestamp);
-      file.close();
-      ok = true;
-    }
-  }
-  if (ok) {
-    // Perbarui cache (di dalam critical section)
-    if (sentLedgerCachedFor != filename) {
-      sentLedgerCachedFor = filename;
-      sentLedgerCache.clear();
-    }
-    sentLedgerCache.push_back(timestamp);
-    std::sort(sentLedgerCache.begin(), sentLedgerCache.end());
-  }
-  sdUnlock();
-  return ok;
-}
-bool SdCardLogger::markRecordSent(const String &filename, uint32_t timestamp) {
-  if (!ready) return false;
-  if (!appendToSentLedger(filename, timestamp)) {
-    return false;
-  }
-  decrementPending(1);
   return true;
 }
 
@@ -402,16 +375,163 @@ void SdCardLogger::logCrash(const String &reason, const String &details) {
   sdUnlock();
 }
 
-int SdCardLogger::getPendingCount() {
-  return pendingCount;
+// ==============================================================
+//  Kursor sinkronisasi
+// ==============================================================
+void SdCardLogger::loadSyncState() {
+  if (rtcSyncMagic == SYNC_STATE_MAGIC) return;  // Wake deep sleep: RTC masih utuh
+
+  Preferences prefs;
+  uint32_t upto = 0;
+  if (prefs.begin(SYNC_NVS_NS, true)) {
+    upto = prefs.getUInt(SYNC_NVS_KEY, 0);
+    prefs.end();
+  }
+  rtcSyncedUpTo = upto;
+  rtcPersistedUpTo = upto;
+  rtcLastRecordTs = 0;
+  // Cold boot: ts record terakhir tidak diketahui, jadi berkas TF1 wajib
+  // dipindai sekali agar data yang tertulis sebelum padam tetap terkirim.
+  rtcBacklogUnknown = true;
+  rtcPendingEstimate = 0;
+  rtcSyncMagic = SYNC_STATE_MAGIC;
+  Serial.printf("[SYNC] Kursor dimuat dari NVS: syncedUpTo=%lu\n", (unsigned long)upto);
 }
 
-void SdCardLogger::incrementPending() {
-  pendingCount++;
+uint32_t SdCardLogger::getSyncedUpTo() const {
+  return rtcSyncedUpTo;
 }
 
-void SdCardLogger::decrementPending(int count) {
-  pendingCount = max(0, pendingCount - count);
+void SdCardLogger::advanceSyncedUpTo(uint32_t ts) {
+  if (ts > rtcSyncedUpTo) rtcSyncedUpTo = ts;
+  if (rtcSyncedUpTo >= rtcLastRecordTs) rtcPendingEstimate = 0;
+}
+
+void SdCardLogger::rewindSyncedUpTo(uint32_t ts) {
+  if (ts < rtcSyncedUpTo) rtcSyncedUpTo = ts;
+  rtcBacklogUnknown = true;
+}
+
+void SdCardLogger::persistSyncState() {
+  if (rtcSyncedUpTo == rtcPersistedUpTo) return;
+  Preferences prefs;
+  if (!prefs.begin(SYNC_NVS_NS, false)) {
+    Serial.println("[SYNC] Gagal membuka NVS untuk menyimpan kursor.");
+    return;
+  }
+  if (prefs.putUInt(SYNC_NVS_KEY, rtcSyncedUpTo) > 0) {
+    rtcPersistedUpTo = rtcSyncedUpTo;
+  }
+  prefs.end();
+}
+
+bool SdCardLogger::hasBacklog() const {
+  return rtcBacklogUnknown || rtcSyncedUpTo < rtcLastRecordTs;
+}
+
+void SdCardLogger::markBacklogDone() {
+  rtcBacklogUnknown = false;
+}
+
+uint32_t SdCardLogger::getPendingEstimate() const {
+  return rtcPendingEstimate;
+}
+
+void SdCardLogger::notePendingConfirmed(uint32_t count) {
+  rtcPendingEstimate = (count >= rtcPendingEstimate) ? 0 : rtcPendingEstimate - count;
+}
+
+// ==============================================================
+//  Pembaca backlog TF1
+// ==============================================================
+void SdCardLogger::beginBacklog(uint32_t afterTs, uint32_t beforeTs) {
+  backlogDays.clear();
+  backlogDayIdx = 0;
+  backlogOffset = 0;
+  backlogAfterTs = afterTs;
+  backlogBeforeTs = beforeTs;
+
+  if (!ready || !sdLock(2000)) return;
+  // Berkas dari tanggal(syncedUpTo) s.d. terbaru. syncedUpTo = 0 (belum
+  // pernah sinkron) -> semua berkas TF1 di kartu.
+  const uint32_t minDay = (afterTs >= TIME_SYNCED_EPOCH_MIN) ? wibDayCode(afterTs) : 0;
+  File dir = SD.open("/data");
+  if (dir && dir.isDirectory()) {
+    File entry = dir.openNextFile();
+    while (entry) {
+      String fn = String(entry.name());
+      int sl = fn.lastIndexOf('/');
+      if (sl >= 0) fn = fn.substring(sl + 1);
+      uint32_t day = entry.isDirectory() ? 0 : parseDayFileName(fn);
+      if (day > 0 && day >= minDay) backlogDays.push_back(day);
+      entry.close();
+      entry = dir.openNextFile();
+    }
+  }
+  if (dir) dir.close();
+  sdUnlock();
+  std::sort(backlogDays.begin(), backlogDays.end());
+}
+
+int SdCardLogger::readBacklog(LogRecord *out, int maxCount) {
+  int count = 0;
+  if (!ready) return -1;
+
+  while (backlogDayIdx < backlogDays.size() && count < maxCount) {
+    if (!sdLock(2000)) return count > 0 ? count : -1;
+    const String path = dayCodePath(backlogDays[backlogDayIdx]);
+    File file = SD.open(path, FILE_READ);
+    if (!file) {
+      sdUnlock();
+      Serial.printf("[SYNC] Gagal membuka %s untuk backlog.\n", path.c_str());
+      return count > 0 ? count : -1;
+    }
+    if (backlogOffset > 0) file.seek(backlogOffset);
+
+    uint8_t buf[512];
+    char line[64];
+    size_t lineLen = 0;
+    bool lineOverflow = false;
+    uint32_t pos = backlogOffset;  // Posisi byte setelah karakter terakhir yang diproses
+    bool full = false;
+
+    while (!full) {
+      int got = file.read(buf, sizeof(buf));
+      if (got <= 0) break;
+      for (int i = 0; i < got; i++) {
+        char c = (char)buf[i];
+        pos++;
+        if (c != '\n') {
+          if (lineLen < sizeof(line) - 1) line[lineLen++] = c;
+          else lineOverflow = true;
+          continue;
+        }
+        line[lineLen] = '\0';
+        LogRecord rec;
+        if (!lineOverflow && parseTf1Line(line, rec) &&
+            rec.timestamp > backlogAfterTs && rec.timestamp < backlogBeforeTs) {
+          out[count++] = rec;
+        }
+        lineLen = 0;
+        lineOverflow = false;
+        if (count >= maxCount) {
+          full = true;
+          break;
+        }
+      }
+    }
+    file.close();
+    sdUnlock();
+
+    if (full) {
+      backlogOffset = pos;  // Lanjutkan dari baris berikutnya pada panggilan berikut
+    } else {
+      // EOF. Sisa baris tanpa '\n' (tulisan terpotong saat padam) diabaikan.
+      backlogDayIdx++;
+      backlogOffset = 0;
+    }
+  }
+  return count;
 }
 
 float SdCardLogger::getFreeSpaceMB() {
@@ -422,83 +542,6 @@ float SdCardLogger::getFreeSpaceMB() {
 float SdCardLogger::getTotalSpaceMB() {
   if (!ready) return 0.0f;
   return (float)(SD.totalBytes()) / (1024.0f * 1024.0f);
-}
-
-std::vector<LogRecord> SdCardLogger::getUnsentRecords(const String &filename, int limit) {
-  std::vector<LogRecord> list;
-  if (!ready) {
-    autoRecover();
-    if (!ready) return list;
-  }
-
-  if (!sdLock(1500)) return list;
-
-  String path = "/data/" + filename;
-  File file = SD.open(path, FILE_READ);
-  if (!file) {
-    sdUnlock();
-    return list;
-  }
-
-  // Skip CSV header
-  if (file.available()) file.readStringUntil('\n');
-
-  // Ledger "sudah terkirim" - authoritative, bukan kolom `sent` di CSV
-  // (kolom itu tidak bisa ditulis ulang tanpa rewrite penuh berkas).
-  std::vector<uint32_t> sentLedger = readSentLedger(filename);
-
-  while (file.available() && (int)list.size() < limit) {
-    String line = file.readStringUntil('\n');
-    line.trim();
-    if (line.length() < 10) continue;
-
-    {
-      LogRecord rec;
-      memset(&rec, 0, sizeof(rec));
-
-      std::vector<String> tokens;
-      int start = 0;
-      int idx = line.indexOf(',');
-      while (idx >= 0) {
-        tokens.push_back(line.substring(start, idx));
-        start = idx + 1;
-        idx = line.indexOf(',', start);
-      }
-      tokens.push_back(line.substring(start));
-
-      if (tokens.size() >= 9) {
-        // Standard format: date,time,minute,timestamp,raw_dist,filt_dist,water_level,temp,sent
-        strncpy(rec.date, tokens[0].c_str(), sizeof(rec.date) - 1);
-        strncpy(rec.time, tokens[1].c_str(), sizeof(rec.time) - 1);
-        rec.minute = (uint8_t)tokens[2].toInt();
-        rec.timestamp = (uint32_t)tokens[3].toInt();
-        rec.rawDistanceCm = tokens[4].toFloat();
-        rec.filteredDistanceCm = tokens[5].toFloat();
-        rec.waterLevelCm = tokens[6].toFloat();
-        rec.temperatureC = tokens[7].toFloat();
-        rec.isSent = false;
-        // Lewati bila timestamp sudah tercatat di ledger "sudah terkirim"
-        if (!std::binary_search(sentLedger.begin(), sentLedger.end(), rec.timestamp)) {
-          list.push_back(rec);
-        }
-      } else if (tokens.size() >= 5) {
-        // Fallback format
-        rec.timestamp = (uint32_t)tokens[0].toInt();
-        rec.rawDistanceCm = tokens[1].toFloat();
-        rec.filteredDistanceCm = rec.rawDistanceCm;
-        rec.waterLevelCm = tokens[2].toFloat();
-        rec.temperatureC = tokens[3].toFloat();
-        rec.isSent = false;
-        if (!std::binary_search(sentLedger.begin(), sentLedger.end(), rec.timestamp)) {
-          list.push_back(rec);
-        }
-      }
-    }
-  }
-
-  file.close();
-  sdUnlock();
-  return list;
 }
 
 std::vector<SdFileInfo> SdCardLogger::listDataFiles() {
@@ -513,7 +556,9 @@ std::vector<SdFileInfo> SdCardLogger::listDataFiles() {
       String fn = String(entry.name());
       int sl = fn.lastIndexOf('/');
       if (sl >= 0) fn = fn.substring(sl + 1);
-      if (fn.startsWith(".") || (!entry.isDirectory() && !fn.endsWith(".csv"))) {
+      // TF1 (.txt) dan CSV lama; berkas tersembunyi (ledger .sent_* lama) dilewati
+      if (entry.isDirectory() || fn.startsWith(".") ||
+          !(fn.endsWith(".txt") || fn.endsWith(".csv"))) {
         entry.close();
         entry = dir.openNextFile();
         continue;
@@ -522,28 +567,17 @@ std::vector<SdFileInfo> SdCardLogger::listDataFiles() {
       strncpy(info.name, fn.c_str(), sizeof(info.name) - 1);
       info.name[sizeof(info.name) - 1] = '\0';
       info.size = entry.size();
-      info.isDirectory = entry.isDirectory();
+      info.isDirectory = false;
       result.push_back(info);
       entry.close();
       entry = dir.openNextFile();
     }
-    dir.close();
   }
+  if (dir) dir.close();
   sdUnlock();
+  // Urut nama = urut tanggal; terbaru di atas
+  std::sort(result.begin(), result.end(), [](const SdFileInfo &a, const SdFileInfo &b) {
+    return strcmp(a.name, b.name) > 0;
+  });
   return result;
-}
-
-bool SdCardLogger::deleteFile(const String &path) {
-  if (!ready) return false;
-  // Security check: only allow deleting files in /data/ or /logs/ and disallow traversal
-  if (!path.startsWith("/data/") && !path.startsWith("/logs/")) return false;
-  if (path.indexOf("..") >= 0) return false;
-
-  if (!sdLock(1500)) return false;
-  bool ok = false;
-  if (SD.exists(path)) {
-    ok = SD.remove(path);
-  }
-  sdUnlock();
-  return ok;
 }

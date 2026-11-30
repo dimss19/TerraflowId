@@ -28,24 +28,17 @@ struct DeviceSettings {
   bool isProvisioned;
 };
 
-// Struct for live telemetry shared with Web UI
+// Pembacaan sensor terakhir untuk halaman Lapangan. Status WiFi/MQTT/SD
+// tidak disalin ke sini - /api/status membacanya langsung saat diminta.
 struct TelemetrySnapshot {
-  float waterLevelCm;
+  bool hasValue;        // false = sensor gagal (lihat err)
   float rawDistanceCm;
-  float filteredDistanceCm;
-  float temperatureC;
-  int signalRssi;
-  bool sdCardOk;
-  int pendingLogs;
-  int readingCount;
-  bool wifiConnected;
-  bool mqttConnected;
-  char dataSource[16]; // "live", "paused"
-  char lastSampleTime[32];
-  int portalRemainingSec;
-  uint32_t samplingIntervalSec;
+  float waterLevelCm;
+  char err[3];          // Kode TF1: "0", "NE", "TO", "CK", "OR", "ER"
+  char source[12];      // "standby", "live", "test"
+  uint32_t sampleEpoch; // 0 = jam belum sinkron
+  uint32_t sampleSeq;   // Naik tiap pembacaan; JS memakai ini agar sampel tidak dobel
   float spreadCm;
-  int validSamples;
 };
 
 class WebServerManager {
@@ -61,11 +54,8 @@ public:
   // Settings & Calibration accessors
   DeviceSettings& getSettings() { return settings; }
   void updateCalibration(float height, float offset, float slope);
+  // Dibatasi SAMPLING_INTERVAL_MIN_SEC..MAX_SEC. Menulis NVS hanya bila berubah.
   void setSamplingInterval(uint32_t sec);
-
-  // Akses ke logger MicroSD (dipakai MqttManager untuk menandai record
-  // terkirim setelah server mengonfirmasi lewat ACK).
-  SdCardLogger* getSdLogger() const { return sdLoggerRef; }
 
   void loadSettings();
   void saveSettings();
@@ -73,7 +63,6 @@ public:
   bool isProvisioned() const { return settings.isProvisioned; }
   String getEffectiveDeviceId();
   String getSoftApSsid();
-  String getCurrentLogFilename();
 
   // Kontrol SoftAP & Mode Tidur
   void startSoftAP();
@@ -85,10 +74,25 @@ public:
   void extendPortalWindow(uint32_t seconds = PORTAL_WINDOW_SEC);
   bool isPortalWindowActive() const { return portalWindowActive; }
 
-  // Test Mode (Streaming data setiap detik seperti uji laboratorium/lapangan)
+  // Daya sensor manual (troubleshooting): bila dimatikan dari web lokal,
+  // dashboard, atau serial, sensor TETAP mati sampai dinyalakan lagi atau
+  // perangkat tidur (flag di RAM biasa, hilang saat deep sleep).
+  void setSensorHeldOff(bool off) { sensorHeldOff = off; }
+  bool isSensorHeldOff() const { return sensorHeldOff; }
+
+  // ------------------------------------------------------------
+  //  Mode uji: stream 1 detik tanpa tulis SD, tanpa tunggu ack
+  // ------------------------------------------------------------
+  //  `cmdId` = id perintah MQTT pemicu ("" bila dari tombol web / serial),
+  //  dipakai untuk cmd/ack saat mode uji berakhir karena waktunya habis.
+  void startTestMode(uint32_t durationSec, const char *cmdId);
+  void stopTestMode();
   bool isTestModeActive();
-  void setTestMode(bool active, uint32_t durationSec = 300);
+  // True SEKALI ketika mode uji berakhir karena waktunya habis (bukan dihentikan).
+  bool consumeTestExpired();
   int getRemainingTestSec();
+  uint32_t getTestUntilEpoch();  // 0 bila tidak aktif / jam belum sinkron
+  const char *getTestCmdId() const { return testCmdId; }
 
   // Dipanggil true bila pengaturan broker MQTT berubah lewat portal.
   // Main loop mengambil flag ini lalu meminta MqttManager menerapkan
@@ -119,10 +123,13 @@ private:
   unsigned long portalStartMs;
   bool portalWindowActive;
 
-  // Test Mode Fields
+  // Mode uji. Batas waktu memakai millis() agar tetap benar walau jam
+  // belum sinkron; epoch-nya (RTC memory) dipakai untuk laporan test_until.
   bool testModeActive;
-  unsigned long testModeStartMs;
-  uint32_t testModeDurationSec;
+  bool testExpired;
+  unsigned long testEndMs;
+  char testCmdId[17];
+  volatile bool sensorHeldOff = false;
 
   void setupRoutes();
   bool isSessionValid(AsyncWebServerRequest *req);

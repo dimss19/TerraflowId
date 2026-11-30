@@ -15,7 +15,7 @@
 // The unified firmware auto-derives unique IDs (e.g. AWLR-<MAC>) if NVS is blank,
 // or reads the custom Device ID configured via the local Web Portal (/settings).
 #define DEVICE_ID             "AWLR-001"
-#define FIRMWARE_VERSION      "1.3.0"
+#define FIRMWARE_VERSION      "1.4.0"
 #define COMPANY_NAME          "PT Tanah Airku Teknologi"
 #define SYSTEM_NAME           "TerraFlow Portable AWLR"
 
@@ -113,12 +113,27 @@
 // 3. OPERATING TIMINGS & INTERVALS
 // ==========================================
 #define SAMPLING_INTERVAL_MS  900000  // Default 15 menit (900 dtk) untuk mode hemat daya
+#define SAMPLING_INTERVAL_MIN_SEC 60     // Interval terkecil 1 menit (opsi 15/30 dtk dihapus)
+#define SAMPLING_INTERVAL_MAX_SEC 86400  // Interval terbesar 24 jam
 #define PORTAL_WINDOW_SEC     180     // Window period 3 menit (180 dtk) Captive Portal saat cold-boot/tombol
 #define DIAGNOSTICS_MS        3600000 // Jeda laporan diagnostik berkala di mode portal (1 jam)
+#define DIAG_MAX_AGE_SEC      21600   // Mode tidur: diagnostik paling lambat tiap 6 jam
 #define WATCHDOG_TIMEOUT_SEC  30      // Task WDT 30s timeout
-#define BULK_CHUNK_SIZE       10      // 10 records per bulk sync MQTT chunk
-#define BULK_THROTTLE_MS      200     // Delay between chunks to prevent broker flooding
-#define BULK_ACK_TIMEOUT_MS   30000   // Batas menunggu ACK server sebelum batch dianggap gagal & dikirim ulang
+
+// Siklus bangun (lihat executeScheduledSamplingCycle di main.cpp)
+#define WIFI_FAST_TIMEOUT_MS  4000    // Batas koneksi cepat (BSSID/kanal/IP dari cache RTC)
+#define WIFI_TOTAL_TIMEOUT_MS 12000   // Batas total koneksi WiFi termasuk fallback DHCP
+#define NTP_WAIT_MS           3000    // Tunggu NTP HANYA bila jam belum valid
+#define MQTT_CONNECT_WAIT_MS  8000    // Batas menunggu koneksi broker
+#define BULK_CHUNK_SIZE       20      // Maks record backlog per pesan data/bulk
+#define ACK_TIMEOUT_MS        3000    // Batas menunggu `ack` server per pesan
+#define SYNC_BUDGET_MS        15000   // Batas total kirim backlog per bangun
+#define POST_ACK_LOOP_MS      150     // Loop MQTT tambahan setelah ack terakhir (perintah susulan)
+
+// Mode uji (stream 1 detik tanpa tulis SD)
+#define TEST_DURATION_MIN_SEC 30
+#define TEST_DURATION_MAX_SEC 1800
+#define TEST_DURATION_DEFAULT_SEC 60
 
 // ==========================================
 // 4. NETWORK & MQTT SETTINGS
@@ -142,20 +157,8 @@
 #define MQTT_PASS             ""
 #endif
 
-// MQTT Topic Templates
-#define TOPIC_DATA            "terraflow/" DEVICE_ID "/data"
-#define TOPIC_DATA_BULK       "terraflow/" DEVICE_ID "/data/bulk"
-#define TOPIC_DATA_BULK_ACK   "terraflow/" DEVICE_ID "/data/bulk/ack"
-#define TOPIC_STATUS          "terraflow/" DEVICE_ID "/status"
-#define TOPIC_ALERT           "terraflow/" DEVICE_ID "/alert"
-#define TOPIC_DIAGNOSTICS     "terraflow/" DEVICE_ID "/diagnostics"
-#define TOPIC_CALIB_SET       "terraflow/" DEVICE_ID "/calibration/set"
-#define TOPIC_CALIB_RESP      "terraflow/" DEVICE_ID "/calibration/response"
-#define TOPIC_CONFIG_INTERVAL "terraflow/" DEVICE_ID "/config/interval"
-#define TOPIC_CMD_RESTART     "terraflow/" DEVICE_ID "/command/restart"
-#define TOPIC_CMD_SYNC        "terraflow/" DEVICE_ID "/command/sync_request"
-#define TOPIC_CMD_TEST_MODE   "terraflow/" DEVICE_ID "/command/test_mode"
-#define TOPIC_CMD_TEST_RESP   "terraflow/" DEVICE_ID "/command/test_mode/response"
+// Topik MQTT dibentuk saat runtime: terraflow/<device_id>/<subtopik>
+// (lihat MqttManager::getTopic). Device ID berasal dari NVS, bukan DEVICE_ID.
 
 // ==========================================
 // 5. CALIBRATION DEFAULTS
